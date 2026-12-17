@@ -68,9 +68,67 @@ internal static class IncrementalUpdateChecks
             corrupted[0] ^= 1;
             await FallBackAsync(selected, next, baseExecutable, () => Full(corrupted));
             await FallBackFromCorruptRangeAsync(selected, next, manifest, baseExecutable);
+            await RetryRangeAsync(previous, baseExecutable);
         }
         finally { folder.Delete(recursive: true); }
-        Console.WriteLine("Block manifests, shifted-block reuse, precise ranges, staged resume and whole-file fallback checks passed.");
+        Console.WriteLine("Block manifests, shifted-block reuse, bounded retries, staged resume and whole-file fallback checks passed.");
+    }
+
+    private static async Task RetryRangeAsync(byte[] previous, string baseExecutable)
+    {
+        // Two missing blocks followed by reusable data make an open-ended retry detectable.
+        using var source = new MemoryStream(previous, writable: false);
+        var reusable = UpdateBlockManifest.Scan(source)[0];
+        const int size = 64 * 1024;
+        byte[] first = new byte[size], second = new byte[size];
+        second[0] = 1;
+        byte[] local = previous[..reusable.Size];
+        byte[] next = [.. local, .. first, .. second, .. local];
+        var manifest = new UpdateBlockManifest(1, Tag, next.Length, Digest(next),
+            [reusable, new(size, Digest(first)), new(size, Digest(second)), reusable]);
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(manifest);
+        var package = new UpdatePackage(Tag, next.Length, manifest.Sha256, new(json.Length, Digest(json)));
+
+        int requests = 0;
+        using var download = new GitHubUpdates(new Reply(request =>
+        {
+            if (request.RequestUri?.AbsoluteUri == manifestUrl) return Full(json);
+            int start = local.Length, end = start + 2 * size - 1;
+            if (++requests == 3) start += size;
+            Check(request.Headers.Range?.ToString() == $"bytes={start}-{end}",
+                "Retries keep the range end and start after the last fully verified block");
+            if (requests == 1) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            if (requests == 2)
+            {
+                var truncated = new ByteArrayContent(next, start, size + 17);
+                truncated.Headers.ContentLength = 2 * size;
+                return Partial(truncated, start, end, next.Length);
+            }
+            Check(requests == 3, "The final missing block should complete the download");
+            return Partial(new ByteArrayContent(second), start, end, next.Length);
+        }));
+
+        using var destination = new MemoryStream();
+        var reports = new List<UpdateProgress>();
+        await download.DownloadAsync(package, destination, new InlineProgress(reports.Add), CancellationToken.None, baseExecutable);
+        Check(requests == 3 && destination.ToArray().SequenceEqual(next) &&
+            reports.Where(p => p.Phase == UpdatePhase.Retrying).Select(p => p.Retry).SequenceEqual([1, 2]),
+            "A 503 followed by a partial block retries only missing bytes and reconstructs the exact release");
+
+        using var pause = new CancellationTokenSource();
+        requests = 0;
+        destination.SetLength(0);
+        try
+        {
+            await download.DownloadAsync(package, destination, new InlineProgress(p =>
+            {
+                if (p.Phase == UpdatePhase.Retrying) pause.Cancel();
+            }), pause.Token, baseExecutable);
+            throw new InvalidOperationException("Cancellation during an incremental retry was ignored.");
+        }
+        catch (OperationCanceledException) when (pause.IsCancellationRequested) { }
+        Check(requests == 1 && destination.ToArray().SequenceEqual(local),
+            "Pausing a retry retains the staged prefix without another request or full download");
     }
 
     private static async Task<int> ReuseBlocksAsync(UpdatePackage selected, byte[] next, byte[] manifest,

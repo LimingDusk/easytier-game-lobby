@@ -32,7 +32,7 @@ internal sealed class RoomChat : IAsyncDisposable
         public bool RequestRefresh() => Interlocked.Exchange(ref refreshRequested, 1) == 0;
     }
 
-    private sealed record Delivery(byte[] Payload)
+    private sealed record Delivery(byte[] Payload, CancellationToken Deadline)
     {
         public TaskCompletionSource<bool> Acknowledged { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -92,7 +92,7 @@ internal sealed class RoomChat : IAsyncDisposable
         }
     }
 
-    public Task<int> SendAsync(string text)
+    public Task<int> SendAsync(string text, IProgress<int>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(text);
         text = text.Trim();
@@ -105,24 +105,7 @@ internal sealed class RoomChat : IAsyncDisposable
             var members = Volatile.Read(ref peers).Members;
             if (disposal != null || members.Count == 0) return Task.FromResult(0);
 
-            CancellationToken stopping = shutdown.Token;
-            var deliveries = new List<Task<bool>>(members.Count);
-            foreach (var address in members.Keys)
-            {
-                if (!outboxes.TryGetValue(address, out var outbox))
-                {
-                    outbox = new PeerOutbox();
-                    outboxes.Add(address, outbox);
-                    outbox.Worker = Task.Run(() => SendQueuedAsync(address, outbox, stopping));
-                }
-                if (outbox.Pending.Count >= MaxQueuedPerPeer) continue;
-
-                var delivery = new Delivery(payload);
-                outbox.Pending.Enqueue(delivery);
-                deliveries.Add(delivery.Acknowledged.Task);
-            }
-
-            var send = CountAcknowledgmentsAsync(deliveries);
+            var send = EnqueueAsync(members, payload, progress);
             sends.Add(send);
             _ = send.ContinueWith(finished =>
             {
@@ -132,10 +115,39 @@ internal sealed class RoomChat : IAsyncDisposable
         }
     }
 
-    private static async Task<int> CountAcknowledgmentsAsync(List<Task<bool>> deliveries) =>
-        (await Task.WhenAll(deliveries).ConfigureAwait(false)).Count(acknowledged => acknowledged);
+    // Called under lifetime. One deadline covers the outboxes, send slots and network exchanges.
+    private async Task<int> EnqueueAsync(IReadOnlyDictionary<IPAddress, string> members, byte[] payload,
+        IProgress<int>? progress)
+    {
+        using var deadline = CreateDeadline(shutdown.Token);
+        var deliveries = new List<Task>(members.Count);
+        int confirmed = 0;
+        foreach (var address in members.Keys)
+        {
+            if (!outboxes.TryGetValue(address, out var outbox))
+            {
+                outbox = new PeerOutbox();
+                outboxes.Add(address, outbox);
+                outbox.Worker = Task.Run(() => SendQueuedAsync(address, outbox));
+            }
+            if (outbox.Pending.Count >= MaxQueuedPerPeer) continue;
 
-    private async Task SendQueuedAsync(IPAddress address, PeerOutbox outbox, CancellationToken stopping)
+            var delivery = new Delivery(payload, deadline.Token);
+            outbox.Pending.Enqueue(delivery);
+            deliveries.Add(ObserveAsync(delivery.Acknowledged.Task));
+        }
+        await Task.WhenAll(deliveries).ConfigureAwait(false);
+        return confirmed;
+
+        async Task ObserveAsync(Task<bool> acknowledgment)
+        {
+            if (!await acknowledgment.ConfigureAwait(false)) return;
+            int count = Interlocked.Increment(ref confirmed);
+            if (count < members.Count) progress?.Report(count);
+        }
+    }
+
+    private async Task SendQueuedAsync(IPAddress address, PeerOutbox outbox)
     {
         while (true)
         {
@@ -152,25 +164,23 @@ internal sealed class RoomChat : IAsyncDisposable
 
             try
             {
-                await sendSlots.WaitAsync(stopping).ConfigureAwait(false);
+                await sendSlots.WaitAsync(delivery.Deadline).ConfigureAwait(false);
                 try
                 {
                     bool acknowledged = Volatile.Read(ref peers).Members.ContainsKey(address) &&
-                        await TrySendAsync(address, delivery.Payload, stopping).ConfigureAwait(false);
+                        await TrySendAsync(address, delivery.Payload, delivery.Deadline).ConfigureAwait(false);
                     delivery.Acknowledged.TrySetResult(acknowledged);
                 }
                 finally { sendSlots.Release(); }
             }
-            catch (OperationCanceledException) when (stopping.IsCancellationRequested)
+            catch (OperationCanceledException) when (delivery.Deadline.IsCancellationRequested)
             { delivery.Acknowledged.TrySetResult(false); }
             catch (Exception error) { delivery.Acknowledged.TrySetException(error); }
         }
     }
 
-    private async Task<bool> TrySendAsync(IPAddress address, byte[] payload, CancellationToken stopping)
+    private async Task<bool> TrySendAsync(IPAddress address, byte[] payload, CancellationToken token)
     {
-        using var deadline = CreateDeadline(stopping);
-        CancellationToken token = deadline.Token;
         try
         {
             using var client = new TcpClient(new IPEndPoint(localAddress, 0)) { NoDelay = true };

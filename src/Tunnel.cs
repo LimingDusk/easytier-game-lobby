@@ -6,20 +6,22 @@ using System.Text;
 
 namespace GameLobby;
 
-internal sealed class Tunnel(SessionLog log) : IDisposable
+internal sealed class Tunnel(SessionLog log, string? engineDirectory = null) : IAsyncDisposable
 {
     private sealed record CoreProcess(Process Process, IPEndPoint Portal, string InstanceName,
         IPAddress? HostAddress, Task<int> Exit)
     {
         public CancellationTokenSource Queries { get; } = new();
+        public List<Task> PendingQueries { get; } = [];
     }
 
     private const int MaxStartAttempts = 5;
+    private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(5);
     private static readonly string[] LogTopics = ["broadcast", "WinDivert", "error", "failed", "conflict", "timeout", "panic"];
-    private string? engineDirectory;
-    // The lobby serializes start and stop. Each exit task belongs to one child process.
+    // The lobby serializes start, query submission and stop. Each exit task belongs to one child process.
     private CoreProcess? core;
 
+    public bool HasCore => core != null;
     public IPAddress? HostAddress => core?.HostAddress;
     public Task<int> Exited => core?.Exit ?? throw new InvalidOperationException("联机内核尚未启动。");
 
@@ -28,7 +30,7 @@ internal sealed class Tunnel(SessionLog log) : IDisposable
         string directory = engineDirectory ??= EngineBundle.Locate();
         string path = Path.Combine(directory, file);
         if (!File.Exists(path))
-            throw new FileNotFoundException("缺少 EasyTier 内核文件，请先运行 Install-Engine.cmd。");
+            throw new FileNotFoundException($"缺少 {file}。请将 EasyTier 安装到 {directory}。");
         var info = new ProcessStartInfo(path)
         {
             WorkingDirectory = directory,
@@ -43,8 +45,9 @@ internal sealed class Tunnel(SessionLog log) : IDisposable
         return info;
     }
 
-    public async Task StartAsync(Room room, bool hosting)
+    public async Task StartAsync(Room room, bool hosting, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (core != null) throw new InvalidOperationException("请先离开当前房间。");
 
         var address = hosting ? HostNetwork.Choose() : null;
@@ -53,16 +56,17 @@ internal sealed class Tunnel(SessionLog log) : IDisposable
 
         for (int attempt = 1; attempt <= MaxStartAttempts; attempt++)
         {
-            if (await TryStartAsync(room, hosting, address).ConfigureAwait(false)) return;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (await TryStartAsync(room, hosting, address, cancellationToken).ConfigureAwait(false)) return;
             if (attempt == MaxStartAttempts) break;
 
             log.Write($"内核监听端口已占用（第 {attempt} 次），正在重试。");
-            await Task.Delay(100 << (attempt - 1)).ConfigureAwait(false);
+            await Task.Delay(100 << (attempt - 1), cancellationToken).ConfigureAwait(false);
         }
         throw new InvalidOperationException($"内核监听端口连续 {MaxStartAttempts} 次绑定失败，请稍后重试。");
     }
 
-    private async Task<bool> TryStartAsync(Room room, bool hosting, IPAddress? address)
+    private async Task<bool> TryStartAsync(Room room, bool hosting, IPAddress? address, CancellationToken cancellationToken)
     {
         IPEndPoint portal;
         int fakeTcpPort;
@@ -106,27 +110,31 @@ internal sealed class Tunnel(SessionLog log) : IDisposable
 
         bool started = false;
         bool keepProcess = false;
-        Task<int>? exit = null;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             started = process.Start();
             if (!started) throw new InvalidOperationException("无法启动 EasyTier 内核。");
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
-            exit = ReadExitCodeAsync(process);
+            var exit = ReadExitCodeAsync(process);
+            core = new CoreProcess(process, portal, instanceName, address, exit);
 
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(10));
             var ready = WaitForPortalAsync(portal, instanceName, deadline.Token);
             if (await Task.WhenAny(ready, exit).ConfigureAwait(false) == exit)
                 deadline.Cancel();
 
             try { await ready.ConfigureAwait(false); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (OperationCanceledException) when (exit.IsCompleted) { }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested)
             {
                 throw new TimeoutException("内核管理接口启动超时，请查看诊断日志。");
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             if (exit.IsCompleted)
             {
                 int code = await exit.ConfigureAwait(false);
@@ -135,23 +143,16 @@ internal sealed class Tunnel(SessionLog log) : IDisposable
                 throw new InvalidOperationException($"EasyTier 启动时已退出（{code}），请查看诊断日志。");
             }
 
-            core = new CoreProcess(process, portal, instanceName, address, exit);
             keepProcess = true;
             return true;
         }
         finally
         {
-            if (!keepProcess)
+            if (!keepProcess && core != null)
+                await StopAsync().ConfigureAwait(false);
+            else if (!keepProcess)
             {
-                try
-                {
-                    if (started && exit?.IsCompletedSuccessfully != true)
-                    {
-                        Kill(process);
-                        await process.WaitForExitAsync().ConfigureAwait(false);
-                    }
-                    if (exit != null) await exit.ConfigureAwait(false);
-                }
+                try { if (started) Kill(process); }
                 finally { process.Dispose(); }
             }
         }
@@ -189,10 +190,20 @@ internal sealed class Tunnel(SessionLog log) : IDisposable
         }
     }
 
-    public Task<string> Query(string command)
+    public Task<string> Query(string command, Func<string, string> render)
     {
+        // Capture this room before queueing work. A later room must never receive its queries.
         var run = core ?? throw new InvalidOperationException("联机内核尚未启动。");
-        return QueryAsync(run.Portal, run.InstanceName, command, run.Queries.Token);
+        var token = run.Queries.Token;
+        var query = Task.Run(async () =>
+        {
+            string json = await QueryAsync(run.Portal, run.InstanceName, command, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            return render(json);
+        }, token);
+        run.PendingQueries.RemoveAll(task => task.IsCompleted);
+        run.PendingQueries.Add(query);
+        return query;
     }
 
     private async Task<string> QueryAsync(IPEndPoint portal, string instanceName, string command, CancellationToken cancellationToken)
@@ -216,7 +227,7 @@ internal sealed class Tunnel(SessionLog log) : IDisposable
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
             Kill(cli);
-            await cli.WaitForExitAsync().ConfigureAwait(false);
+            await cli.WaitForExitAsync().WaitAsync(StopTimeout).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             throw new TimeoutException("节点查询超时，可稍后重试。");
         }
@@ -234,20 +245,26 @@ internal sealed class Tunnel(SessionLog log) : IDisposable
         catch (Exception e) when ((e is InvalidOperationException or Win32Exception) && process.HasExited) { }
     }
 
-    public void Stop()
+    public async Task StopAsync()
     {
         var run = core;
         if (run == null) return;
-        if (!run.Exit.IsCompletedSuccessfully) Kill(run.Process);
         run.Queries.Cancel();
-        try { run.Exit.GetAwaiter().GetResult(); }
-        finally
+        // Keep the handle on failure so the caller can retry without orphaning the process.
+        if (!run.Process.HasExited)
+            await Task.Run(() => Kill(run.Process)).ConfigureAwait(false);
+        // Don't let the window close while a cancelled CLI is still cleaning up.
+        var drained = Task.WhenAll(run.PendingQueries.Append(run.Exit));
+        try { await drained.WaitAsync(StopTimeout).ConfigureAwait(false); }
+        catch (Exception) when (drained.IsCompleted && run.Process.HasExited)
         {
-            core = null;
-            run.Process.Dispose();
-            run.Queries.Dispose();
+            // Query cancellation/failures are already observed by their callers.
+            if (run.Exit.IsFaulted) log.Write("联机内核已停止，未能读取退出状态。");
         }
+        core = null;
+        run.Process.Dispose();
+        run.Queries.Dispose();
     }
 
-    public void Dispose() => Stop();
+    public ValueTask DisposeAsync() => new(StopAsync());
 }

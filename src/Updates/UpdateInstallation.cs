@@ -10,6 +10,7 @@ internal sealed class UpdateInstallation
 {
     private sealed record InstalledUpdate(string Directory, UpdatePackage Package, ReleaseVersion Version, DateTime Completed);
 
+    private const string DownloadName = "package.download";
     private readonly string programFiles;
     private readonly string root;
     private readonly string directory;
@@ -93,14 +94,15 @@ internal sealed class UpdateInstallation
         EnsureRoot(create: true);
         UpdateFiles.DirectoryAt(directory, create: true);
         using var updateLock = UpdateFiles.CreateFile(Path.Combine(directory, "update.lock"), FileMode.OpenOrCreate);
-        if (ReadReceipt(receipt) is { } installed && IsNewer(GetVersion(installed)) &&
+        var installed = ReadReceipt(receipt);
+        if (installed is not null && IsNewer(GetVersion(installed)) &&
             GetVersion(installed).CompareTo(GetVersion(package)) > 0)
             package = installed;
 
         string executablePath = PackagePath(directory, package);
         string packageDirectory = Path.GetDirectoryName(executablePath)!;
         UpdateFiles.DirectoryAt(packageDirectory, create: true);
-        string download = Path.Combine(packageDirectory, "package.download");
+        string download = Path.Combine(packageDirectory, DownloadName);
         string pending = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".json");
         try
         {
@@ -130,10 +132,54 @@ internal sealed class UpdateInstallation
                 File.Move(pending, receipt, overwrite: true);
             }
             catch { UpdateRestart.Stop(child); throw; }
+            TrimOldPackages(package, installed);
             return child.Id;
         }
         finally { TryDelete(pending); }
     }
+
+    // Only after activation, while this launcher's update.lock is still held.
+    private void TrimOldPackages(UpdatePackage active, UpdatePackage? previous)
+    {
+        var cutoff = DateTime.UtcNow.AddDays(-7);
+        string? runningFolder = Path.GetDirectoryName(executable);
+        string[] files = [GitHubUpdates.AssetName, DownloadName];
+        try
+        {
+            foreach (string folder in Directory.EnumerateDirectories(directory))
+            {
+                string digest = Path.GetFileName(folder);
+                if (!UpdatePackage.ValidDigest(digest) ||
+                    digest.Equals(active.Sha256, StringComparison.OrdinalIgnoreCase) ||
+                    digest.Equals(previous?.Sha256, StringComparison.OrdinalIgnoreCase) ||
+                    folder.Equals(runningFolder, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                try
+                {
+                    UpdateFiles.DirectoryAt(folder, create: false);
+                    bool removed = false;
+                    foreach (string name in files)
+                    {
+                        string path = Path.Combine(folder, name);
+                        if (!File.Exists(path)) continue;
+                        UpdateFiles.VerifyFile(path);
+                        if (File.GetLastWriteTimeUtc(path) >= cutoff) continue;
+                        // Delete only if the same open can also obtain exclusive access.
+                        using var unused = File.OpenHandle(path, FileMode.Open, FileAccess.Read,
+                            FileShare.None, FileOptions.DeleteOnClose);
+                        removed = true;
+                    }
+                    if (removed && !Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder);
+                }
+                catch (Exception error) when (IsCleanupFailure(error)) { /* Busy or untrusted package. */ }
+            }
+        }
+        catch (Exception error) when (IsCleanupFailure(error)) { /* Cleanup cannot undo a successful update. */ }
+    }
+
+    private static bool IsCleanupFailure(Exception error) =>
+        IsStartupUpdateFailure(error) || error is ArgumentException or System.Security.SecurityException;
 
     private void EnsureRoot(bool create)
     {

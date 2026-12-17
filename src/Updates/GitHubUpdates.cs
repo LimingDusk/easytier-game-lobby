@@ -32,6 +32,23 @@ internal sealed class GitHubUpdates : IDisposable
     private readonly HttpClient client;
     private readonly TimeSpan readIdleTimeout;
 
+    // Share the retry limit across the manifest, all ranges and any fallback download.
+    private sealed class DownloadRetryPolicy(Stream destination, long size, IProgress<UpdateProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        private int attempts;
+
+        internal async Task<bool> WaitAsync(HttpRequestException error)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (attempts >= DownloadRetries || !Retryable(error.StatusCode)) return false;
+            attempts++;
+            progress?.Report(new(UpdatePhase.Retrying, Percent(destination.Length, size), attempts));
+            await Task.Delay(TimeSpan.FromSeconds(attempts), cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+    }
+
     private sealed class BlockComparer : IEqualityComparer<UpdateBlock>
     {
         internal static readonly BlockComparer Instance = new();
@@ -111,21 +128,22 @@ internal sealed class GitHubUpdates : IDisposable
         cancellationToken.ThrowIfCancellationRequested();
         if (destination.Length > package.Size) destination.SetLength(0);
 
+        var retries = new DownloadRetryPolicy(destination, package.Size, progress, cancellationToken);
         if (baseExecutable is not null && destination.Length < package.Size &&
-            await TryDownloadBlocksAsync(package, destination, baseExecutable, progress, cancellationToken).ConfigureAwait(false) &&
+            await TryDownloadBlocksAsync(package, destination, baseExecutable, progress, retries, cancellationToken).ConfigureAwait(false) &&
             await VerifyDownloadAsync(package, destination, progress, cancellationToken).ConfigureAwait(false))
             return;
 
         cancellationToken.ThrowIfCancellationRequested();
-        await DownloadRemainderAsync(package, destination, progress, cancellationToken).ConfigureAwait(false);
+        await DownloadRemainderAsync(package, destination, progress, retries, cancellationToken).ConfigureAwait(false);
         if (!await VerifyDownloadAsync(package, destination, progress, cancellationToken).ConfigureAwait(false))
             throw new InvalidDataException("更新包未通过 SHA-256 校验，重试时会重新下载。");
     }
 
     private async Task DownloadRemainderAsync(UpdatePackage package, Stream destination, IProgress<UpdateProgress>? progress,
-        CancellationToken cancellationToken)
+        DownloadRetryPolicy retries, CancellationToken cancellationToken)
     {
-        int retries = 0;
+        bool restarted = false;
         var address = DownloadAddress(package.Tag);
         progress?.Report(new(UpdatePhase.Downloading, Percent(destination.Length, package.Size)));
         while (destination.Length < package.Size)
@@ -137,6 +155,9 @@ internal sealed class GitHubUpdates : IDisposable
                 using var response = await OpenDownloadAsync(address, wanted, cancellationToken).ConfigureAwait(false);
                 if (DownloadRange(response, offset, package.Size) is not { } range)
                 {
+                    // A broken proxy can alternate a short 206 with a 416 forever.
+                    if (restarted) throw new InvalidDataException("服务器多次返回无效的更新数据范围，请稍后重试。");
+                    restarted = true;
                     destination.SetLength(0);
                     progress?.Report(new(UpdatePhase.Downloading));
                     continue;
@@ -146,11 +167,7 @@ internal sealed class GitHubUpdates : IDisposable
             }
             catch (HttpRequestException error)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (retries >= DownloadRetries || !Retryable(error.StatusCode)) throw;
-                retries++;
-                progress?.Report(new(UpdatePhase.Retrying, Percent(destination.Length, package.Size), retries));
-                await Task.Delay(TimeSpan.FromSeconds(retries), cancellationToken).ConfigureAwait(false);
+                if (!await retries.WaitAsync(error).ConfigureAwait(false)) throw;
             }
         }
     }
@@ -168,14 +185,14 @@ internal sealed class GitHubUpdates : IDisposable
     }
 
     private async Task<bool> TryDownloadBlocksAsync(UpdatePackage package, Stream destination, string baseExecutable,
-        IProgress<UpdateProgress>? progress, CancellationToken cancellationToken)
+        IProgress<UpdateProgress>? progress, DownloadRetryPolicy retries, CancellationToken cancellationToken)
     {
         if (package.Manifest is not { } manifestAsset || manifestAsset.Size is <= 0 or > UpdateBlockManifest.MaximumManifestSize ||
             !UpdatePackage.ValidDigest(manifestAsset.Sha256)) return false;
 
         using var baseFile = TryOpenBaseExecutable(baseExecutable);
         if (baseFile is null) return false;
-        var manifest = await TryReadManifestAsync(package, manifestAsset, cancellationToken).ConfigureAwait(false);
+        var manifest = await TryReadManifestAsync(package, manifestAsset, retries, cancellationToken).ConfigureAwait(false);
         if (manifest is null) return false;
         var offsets = ScanBaseExecutable(baseFile, cancellationToken);
         if (offsets is null) return false;
@@ -225,31 +242,38 @@ internal sealed class GitHubUpdates : IDisposable
 
             var missing = blocks.Skip(index).Take(end - index);
             if (!await TryDownloadBlockRangeAsync(package, destination, missing, rangeSize,
-                buffer, ReportProgress, cancellationToken).ConfigureAwait(false)) return false;
+                buffer, ReportProgress, retries, cancellationToken).ConfigureAwait(false)) return false;
             index = end;
         }
         return true;
     }
 
     private async Task<UpdateBlockManifest?> TryReadManifestAsync(UpdatePackage package, UpdateManifestAsset asset,
-        CancellationToken cancellationToken)
+        DownloadRetryPolicy retries, CancellationToken cancellationToken)
     {
-        try
+        while (true)
         {
-            using var response = await OpenDownloadAsync(DownloadAddress(package.Tag, ManifestAssetName), null,
-                cancellationToken).ConfigureAwait(false);
-            if (response.StatusCode != HttpStatusCode.OK) return null;
-            ValidateContentHeaders(response.Content, asset.Size);
+            try
+            {
+                using var response = await OpenDownloadAsync(DownloadAddress(package.Tag, ManifestAssetName), null,
+                    cancellationToken).ConfigureAwait(false);
+                if (response.StatusCode != HttpStatusCode.OK) return null;
+                ValidateContentHeaders(response.Content, asset.Size);
 
-            using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            idle.CancelAfter(readIdleTimeout);
-            using var source = await ReadDownloadStreamAsync(response.Content, idle.Token, cancellationToken).ConfigureAwait(false);
-            byte[] json = new byte[(int)asset.Size];
-            await ReadTransferExactlyAsync(source, json, idle, cancellationToken).ConfigureAwait(false);
-            await VerifyTransferEndAsync(response.Content, source, idle, cancellationToken).ConfigureAwait(false);
-            return MatchesHash(json, asset.Sha256) ? UpdateBlockManifest.TryRead(json, package) : null;
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                idle.CancelAfter(readIdleTimeout);
+                using var source = await ReadDownloadStreamAsync(response.Content, idle.Token, cancellationToken).ConfigureAwait(false);
+                byte[] json = new byte[(int)asset.Size];
+                await ReadTransferExactlyAsync(source, json, idle, cancellationToken).ConfigureAwait(false);
+                await VerifyTransferEndAsync(response.Content, source, idle, cancellationToken).ConfigureAwait(false);
+                return MatchesHash(json, asset.Sha256) ? UpdateBlockManifest.TryRead(json, package) : null;
+            }
+            catch (HttpRequestException error)
+            {
+                if (!await retries.WaitAsync(error).ConfigureAwait(false)) return null;
+            }
+            catch (InvalidDataException) { return null; }
         }
-        catch (Exception error) when (error is HttpRequestException or InvalidDataException) { return null; }
     }
 
     private static FileStream? TryOpenBaseExecutable(string path)
@@ -309,33 +333,43 @@ internal sealed class GitHubUpdates : IDisposable
 
     private async Task<bool> TryDownloadBlockRangeAsync(UpdatePackage package, Stream destination,
         IEnumerable<UpdateBlock> blocks, int length, byte[] buffer, Action reportProgress,
-        CancellationToken cancellationToken)
+        DownloadRetryPolicy retries, CancellationToken cancellationToken)
     {
-        long start = destination.Length;
-        long limit = start + length;
-        try
+        long limit = destination.Length + length;
+        int completed = 0;
+        while (true)
         {
-            var wanted = new RangeHeaderValue(start, limit - 1);
-            using var response = await OpenDownloadAsync(DownloadAddress(package.Tag), wanted, cancellationToken).ConfigureAwait(false);
-            if (response.StatusCode != HttpStatusCode.PartialContent ||
-                DownloadRange(response, start, package.Size) is not { } actual || actual != (start, limit)) return false;
-            ValidateContentHeaders(response.Content, length);
-
-            using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            idle.CancelAfter(readIdleTimeout);
-            using var source = await ReadDownloadStreamAsync(response.Content, idle.Token, cancellationToken).ConfigureAwait(false);
-            foreach (var block in blocks)
+            try
             {
-                Memory<byte> data = buffer.AsMemory(0, block.Size);
-                await ReadTransferExactlyAsync(source, data, idle, cancellationToken).ConfigureAwait(false);
-                if (!MatchesHash(data.Span, block.Sha256)) return false;
-                await destination.WriteAsync(data, cancellationToken).ConfigureAwait(false);
-                reportProgress();
+                // Only complete, verified blocks have been appended. Keep the original upper bound.
+                long start = destination.Length;
+                var wanted = new RangeHeaderValue(start, limit - 1);
+                using var response = await OpenDownloadAsync(DownloadAddress(package.Tag), wanted, cancellationToken).ConfigureAwait(false);
+                if (response.StatusCode != HttpStatusCode.PartialContent ||
+                    DownloadRange(response, start, package.Size) is not { } actual || actual != (start, limit)) return false;
+                ValidateContentHeaders(response.Content, limit - start);
+
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                idle.CancelAfter(readIdleTimeout);
+                using var source = await ReadDownloadStreamAsync(response.Content, idle.Token, cancellationToken).ConfigureAwait(false);
+                foreach (var block in blocks.Skip(completed))
+                {
+                    Memory<byte> data = buffer.AsMemory(0, block.Size);
+                    await ReadTransferExactlyAsync(source, data, idle, cancellationToken).ConfigureAwait(false);
+                    if (!MatchesHash(data.Span, block.Sha256)) return false;
+                    await destination.WriteAsync(data, cancellationToken).ConfigureAwait(false);
+                    completed++;
+                    reportProgress();
+                }
+                await VerifyTransferEndAsync(response.Content, source, idle, cancellationToken).ConfigureAwait(false);
+                return true;
             }
-            await VerifyTransferEndAsync(response.Content, source, idle, cancellationToken).ConfigureAwait(false);
-            return true;
+            catch (HttpRequestException error)
+            {
+                if (destination.Length == limit || !await retries.WaitAsync(error).ConfigureAwait(false)) return false;
+            }
+            catch (InvalidDataException) { return false; }
         }
-        catch (Exception error) when (error is HttpRequestException or InvalidDataException) { return false; }
     }
 
     private static bool MatchesHash(ReadOnlySpan<byte> data, string digest) =>

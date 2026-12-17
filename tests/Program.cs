@@ -1,6 +1,12 @@
 using GameLobby;
 using GameLobby.Games;
 
+if (args is ["--network-name" or "-p", ..])
+{
+    await TunnelChecks.RunToolAsync(args);
+    return;
+}
+
 var game = GameProfile.All.Single(g => g.Id == "CIV6");
 var host = Room.Create(game);
 var guest = Room.Parse(game, "  " + host.Invite.ToLowerInvariant() + " ");
@@ -50,6 +56,20 @@ if (!NetworkReport.Peers(localOnly).Contains("尚未发现队友") ||
 var pair = """[{"hostname":"self","cost":"Local","ipv4":"10.0.0.1"},{"hostname":"other","cost":"p2p","ipv4":"10.0.0.2"}]""";
 if (!NetworkReport.Peers(pair).Contains("已发现 1") || !NetworkReport.Peers(pair).Contains("10.0.0.2"))
     throw new Exception("Remote peer missing");
+var joined = NetworkReport.ReadPeers(pair);
+var localIp = System.Net.IPAddress.Parse("10.0.0.1");
+int checks = 0;
+var confirmed = joined.CheckLocalAddress(null, address => { checks++; return address.Equals(localIp); });
+if (checks != 1 || !localIp.Equals(confirmed.AssignedAddress) || !confirmed.Summary.Contains("已发现 1") ||
+    !confirmed.LocalStatus.Contains("已就绪"))
+    throw new Exception("A guest's local adapter should be checked once for both lobby and chat");
+foreach (var pending in new[] {
+    joined.CheckLocalAddress(localIp, _ => false),
+    joined.CheckLocalAddress(System.Net.IPAddress.Parse("10.1.0.1"), _ => true),
+    joined.CheckLocalAddress(null, _ => throw new System.Net.NetworkInformation.NetworkInformationException()),
+    NetworkReport.ReadPeers(pair.Replace("10.0.0.1", "0.0.0.0")).CheckLocalAddress(null, _ => true) })
+    if (pending.AssignedAddress != null || pending.Summary.Contains("可进入游戏") || pending.LocalStatus.Length == 0)
+        throw new Exception("A missing, mismatched or unverified local address must keep the room pending");
 if (!NetworkReport.Broadcast("""[{"name":"udp_broadcast_relay_packets_forwarded","value":3}]""").Contains("转发 3"))
     throw new Exception("Missing broadcast metric");
 var partialStats = """[{"name":"unrelated","value":42},{"name":"udp_broadcast_relay_packets_forwarded","value":0},{"name":"udp_broadcast_relay_packets_forwarded","value":7}]""";
@@ -81,8 +101,17 @@ Console.WriteLine("Diagnostics checks passed.");
 
 if (HostNetwork.Choose([]).ToString() != "10.126.126.1" ||
     HostNetwork.Choose([(System.Net.IPAddress.Parse("10.126.126.200"), 25)]).ToString() == "10.126.126.1" ||
-    !HostNetwork.Choose([(System.Net.IPAddress.Parse("10.99.0.1"), 8)]).ToString().StartsWith("172."))
+    HostNetwork.Choose([(System.Net.IPAddress.Parse("10.99.0.1"), 8)]).ToString() != "172.16.0.1" ||
+    HostNetwork.Choose([(System.Net.IPAddress.Parse("10.126.126.1"), 16)]).ToString() != "10.127.0.1" ||
+    HostNetwork.Choose([(System.Net.IPAddress.Parse("10.128.0.1"), 9),
+        (System.Net.IPAddress.Parse("10.97.0.1"), 10)]).ToString() != "10.0.0.1")
     throw new Exception("Host subnet conflict detection failed");
+try
+{
+    HostNetwork.Choose([(System.Net.IPAddress.Any, 0)]);
+    throw new Exception("A default network should cover all candidate subnets");
+}
+catch (InvalidOperationException) { }
 if (NetworkReport.Peers(localOnly).Contains("等待虚拟 IP"))
     throw new Exception("Bootstrap is incorrectly waiting for a player IP");
 
@@ -120,3 +149,4 @@ if (waitingRoster.Nodes.Count(n => !n.Shared) != 1 ||
 Console.WriteLine("Room members and connection labels passed.");
 
 await ChatChecks.RunAsync(host.Secret, Room.Create(game).Secret);
+await TunnelChecks.RunAsync(host);

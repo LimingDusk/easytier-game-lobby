@@ -88,7 +88,7 @@ public partial class Lobby
             await CheckUpdatesAsync(manual: true);
             return;
         }
-        if (starting || currentRoom is not null)
+        if (starting || stopping || closeAfterRoom || tunnel.HasCore || currentRoom is not null)
         {
             status.Text = "离开房间后可以安装更新。";
             return;

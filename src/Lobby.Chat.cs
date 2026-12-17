@@ -164,12 +164,23 @@ public partial class Lobby
     {
         if (!chatSend.IsEnabled) return;
         int current = chatUiGeneration;
-        if (SubmitChat(chatInput.Text.Trim()) is not { } submission) return;
+        ChatLine? pending = null;
+        int confirmed = 0;
+        void ShowProgress(int count, int total)
+        {
+            // Dispatcher callbacks from different peers may arrive out of order or after completion.
+            if (pending == null || current != chatUiGeneration || count <= confirmed) return;
+            confirmed = count;
+            pending.Delivery = $"已送达 {count}/{total}，发送中…";
+        }
+
+        if (SubmitChat(chatInput.Text.Trim(), ShowProgress) is not { } submission) return;
         var line = AppendChatLine(submission.Message, own: true, submission.Recipients == 0 ? "仅自己可见" : "发送中");
         chatInput.Clear();
         chatInput.Focus();
         if (submission.Recipients == 0) return;
 
+        pending = line;
         try
         {
             int delivered = await submission.Delivery;
@@ -181,6 +192,7 @@ public partial class Lobby
             if (current == chatUiGeneration) line.Delivery = "未获送达确认";
             throw;
         }
+        finally { pending = null; }
     }
 
     private async void CopyChatMessage(object sender, RoutedEventArgs e)

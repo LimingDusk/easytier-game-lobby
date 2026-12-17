@@ -18,21 +18,32 @@ internal static class HostNetwork
 
     internal static IPAddress Choose((IPAddress Address, int Prefix)[] existing)
     {
-        // Prefer EasyTier's usual DHCP subnet. Use another private /24 if a local link overlaps.
-        for (int i = 0; i < 65536 + 4096; i++)
+        // Work in /24 units. A broader link can rule out thousands of candidates at once.
+        var occupied = new (uint First, uint Last)[existing.Length];
+        for (int i = 0; i < existing.Length; i++)
         {
-            int subnet = (i + 0x7e7e) & 0xffff;
-            byte[] bytes = i < 65536 ? [(byte)10, (byte)(subnet >> 8), (byte)subnet, (byte)1]
-                : [(byte)172, (byte)(16 + ((i >> 8) & 15)), (byte)i, (byte)1];
-            uint candidate = BinaryPrimitives.ReadUInt32BigEndian(bytes);
-            bool conflict = existing.Any(link =>
+            var (address, prefix) = existing[i];
+            uint subnet = BinaryPrimitives.ReadUInt32BigEndian(address.GetAddressBytes()) >> 8;
+            uint wildcard = (1u << (24 - Math.Min(24, prefix))) - 1;
+            occupied[i] = (subnet & ~wildcard, subnet | wildcard);
+        }
+
+        // Start at 10.126.126.0, wrap within 10/8, then try 172.16/12.
+        ReadOnlySpan<(uint First, uint Last)> pools =
+            [(0x0A7E7E, 0x0AFFFF), (0x0A0000, 0x0A7E7D), (0xAC1000, 0xAC1FFF)];
+        foreach (var pool in pools)
+        {
+            uint candidate = pool.First;
+            while (candidate <= pool.Last)
             {
-                int prefix = Math.Min(24, link.Prefix);
-                uint mask = prefix == 0 ? 0 : uint.MaxValue << (32 - prefix);
-                uint address = BinaryPrimitives.ReadUInt32BigEndian(link.Address.GetAddressBytes());
-                return (address & mask) == (candidate & mask);
-            });
-            if (!conflict) return new IPAddress(bytes);
+                uint next = candidate;
+                foreach (var link in occupied)
+                    if (candidate >= link.First && candidate <= link.Last)
+                        next = Math.Max(next, link.Last + 1);
+                if (candidate == next)
+                    return new IPAddress([(byte)(candidate >> 16), (byte)(candidate >> 8), (byte)candidate, 1]);
+                candidate = next;
+            }
         }
         throw new InvalidOperationException("本机已有网络覆盖了候选房间网段。请检查其他 VPN 或虚拟网卡。");
     }

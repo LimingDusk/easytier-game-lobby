@@ -65,6 +65,8 @@ internal static class UpdateWindowsChecks
             using (var source = File.OpenRead(path))
                 package = new(tag, source.Length, Convert.ToHexString(SHA256.HashData(source)));
 
+            string installedCache = LauncherCache(sandbox, original);
+            string abandoned = CacheFile(installedCache, 1, "package.download");
             using var pause = new CancellationTokenSource();
             using (var first = new GitHubUpdates(new Reply(_ =>
                 new(HttpStatusCode.OK) { Content = new StreamContent(File.OpenRead(path)) })))
@@ -81,6 +83,8 @@ internal static class UpdateWindowsChecks
             }
             if (installation.TryLaunchInstalledUpdate() is not null)
                 throw new InvalidOperationException("A paused download must not activate a version.");
+            if (!File.Exists(abandoned))
+                throw new InvalidOperationException("Pausing an update should not trim the cache.");
 
             using var valid = new GitHubUpdates(new Reply(request =>
             {
@@ -93,14 +97,32 @@ internal static class UpdateWindowsChecks
                 response.Content.Headers.ContentRange = new ContentRangeHeaderValue(offset, package.Size - 1, package.Size);
                 return response;
             }));
-            var reopened = new UpdateInstallation(sandbox, original, Parse("0.0.0-alpha.1"));
-            int pid = reopened.ApplyAsync(valid, package, null, CancellationToken.None)
-                .GetAwaiter().GetResult();
-            using (var child = Process.GetProcessById(pid)) VerifyAndClose(child);
+            string obsolete = CacheFile(installedCache, 2, GitHubUpdates.AssetName);
+            string unrelated = CacheFile(installedCache, 2, "unrelated.txt");
+            string recent = CacheFile(installedCache, 3, "package.download", old: false);
+            string busy = CacheFile(installedCache, 4, GitHubUpdates.AssetName);
+            string previous = CacheFile(installedCache, 5, GitHubUpdates.AssetName);
+            string sibling = LauncherCache(sandbox, Path.Combine(sandbox, "Other.exe"));
+            UpdateFiles.DirectoryAt(sibling, create: true);
+            string otherLauncher = CacheFile(sibling, 6, "package.download");
+            string current = CacheFile(installedCache, 7, GitHubUpdates.AssetName);
+            var reopened = new UpdateInstallation(sandbox, current, Parse("0.0.0-alpha.1"));
+            string previousDigest = Path.GetFileName(Path.GetDirectoryName(previous)!);
+            using (var record = UpdateFiles.CreateFile(Path.Combine(installedCache, "installed.json"), FileMode.CreateNew))
+                JsonSerializer.Serialize(record, new UpdatePackage("v0.0.0-alpha.1", 1, previousDigest));
+            using (File.Open(busy, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            {
+                int pid = reopened.ApplyAsync(valid, package, null, CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                using var child = Process.GetProcessById(pid);
+                VerifyAndClose(child);
+            }
+            if (File.Exists(obsolete) || Directory.Exists(Path.GetDirectoryName(abandoned)) ||
+                !new[] { current, previous, unrelated, recent, busy, otherLauncher }.All(File.Exists))
+                throw new InvalidOperationException("Update cleanup must remove only expired, unused files of this launcher.");
 
             using var relaunched = installation.TryLaunchInstalledUpdate()
                 ?? throw new InvalidOperationException("The original launcher did not open the installed version.");
-            string installedCache = LauncherCache(sandbox, original);
             string installedPath = Path.Combine(installedCache, package.Sha256, GitHubUpdates.AssetName);
             VerifyAndClose(relaunched, installedPath);
             using (var record = JsonDocument.Parse(File.ReadAllText(Path.Combine(installedCache, "installed.json"))))
@@ -109,9 +131,19 @@ internal static class UpdateWindowsChecks
             CheckAlternateLauncher(sandbox, original, path, package, installedPath);
             if (File.ReadAllText(original) != "original")
                 throw new InvalidOperationException("The original launcher was modified.");
-            Console.WriteLine("Protected Windows installation, resumed download, failed checksum and relaunch across launcher locations passed.");
+            Console.WriteLine("Protected Windows installation, resume, cache cleanup, failed checksum and relaunch across launcher locations passed.");
         }
         finally { Directory.Delete(sandbox, recursive: true); }
+    }
+
+    private static string CacheFile(string cache, byte value, string name, bool old = true)
+    {
+        string folder = Path.Combine(cache, Convert.ToHexString(SHA256.HashData(new byte[] { value })));
+        UpdateFiles.DirectoryAt(folder, create: true);
+        string path = Path.Combine(folder, name);
+        using (var file = UpdateFiles.CreateFile(path, FileMode.CreateNew)) file.WriteByte(value);
+        if (old) File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-30));
+        return path;
     }
 
     private static void CheckAlternateLauncher(string sandbox, string original, string fixture, UpdatePackage package,

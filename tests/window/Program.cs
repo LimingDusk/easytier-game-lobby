@@ -91,9 +91,10 @@ internal static class WindowChecks
                     i < names.Length ? names[i] : $"PC-{i+1}", $"10.126.126.{i+1}",
                     i == 0 ? "Local" : i == 4 ? "relay(2)" : "p2p"))
                     .Append(new("PublicServer_DreamLife", "", "p2p")).ToArray();
-                var snapshot = new NetworkReport.PeerState("", nodes);
+                var snapshot = new NetworkReport.PeerState("", nodes).CheckLocalAddress(null, _ => true);
                 window.ShowPeers(snapshot, snapshot.Details);
                 Layout();
+                Check(window.roomState.Text.Contains("房间已连接"), "Only a verified adapter is shown as connected");
                 Check(window.members.table.Items.Count == count && window.countBadge.Text == $"{count} 人", "Roster size");
                 Check(window.diagnosticNodes.table.Items.Count == count + 1, "Diagnostic roster");
             }
@@ -173,6 +174,16 @@ internal static class WindowChecks
             int chatCount = window.chatMessages.Items.Count;
 
             window.chatInput.Text = "还没发送的草稿";
+            window.ApplyPeerReport(null, "测试成员查询超时");
+            Check(window.chatInput.Text == "还没发送的草稿" && window.chatInput.IsReadOnly &&
+                  !window.chatSend.IsEnabled && window.chatMessages.Items.Count == chatCount &&
+                  window.countBadge.Text == "待查询" && !window.roomState.Text.Contains("房间已连接"),
+                  "An unavailable roster pauses chat and preserves the conversation and draft");
+            var configuring = NetworkReport.ReadPeers("""[{"hostname":"self","ipv4":"10.126.126.1","cost":"Local"}]""")
+                .CheckLocalAddress(null, _ => false);
+            window.ApplyPeerReport(configuring, configuring.Details);
+            Check(window.roomState.Text.Contains("正在组网") && window.localAddress.Text.Contains("正在配置") &&
+                  !window.chatSend.IsEnabled, "A core IP alone does not make the Windows adapter ready");
             ToggleChat();
             Check(!window.chatPanel.IsVisible && window.chatColumn.Width.Value == 0 && window.membersCard.IsVisible &&
                   window.chatInput.Text == "还没发送的草稿", "Collapsing chat restores member width and keeps the current draft");

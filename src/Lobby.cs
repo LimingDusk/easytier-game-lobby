@@ -14,13 +14,17 @@ public partial class Lobby : Window
     private readonly SessionLog log = new(Path.Combine(Environment.GetFolderPath(
         Environment.SpecialFolder.LocalApplicationData), "EasyTierGameLobby", "Logs"));
     private readonly Tunnel tunnel;
-    private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(4) };
+    private static readonly TimeSpan ForegroundInterval = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan MinimizedInterval = TimeSpan.FromSeconds(12);
+    private readonly DispatcherTimer timer = new() { Interval = ForegroundInterval };
     private GameProfile selectedGame = GameProfile.All[0];
     private Room? currentRoom;
     private string customBootstrap = "";
     private string lastPeerReport = "";
     private int generation;
-    private bool inspecting, readingDiagnostics, starting, closeAfterStart, revealed;
+    private CancellationTokenSource? startCancellation;
+    private bool starting => startCancellation != null;
+    private bool inspecting, refreshAfterInspection, readingDiagnostics, stopping, closeAfterRoom, revealed;
     private long nextDiagnostics;
     private bool diagnosticsOpen => diagnosticsPage.Visibility == Visibility.Visible;
 
@@ -37,7 +41,7 @@ public partial class Lobby : Window
         games.Click += (_, _) => OpenGames();
         host.Click += (_, _) => _ = RunActionAsync(() => StartRoomAsync(true), "创建房间失败");
         join.Click += (_, _) => _ = RunActionAsync(() => StartRoomAsync(false), "加入房间失败");
-        leave.Click += (_, _) => EndRoom("已离开房间");
+        leave.Click += (_, _) => _ = EndRoomAsync("已离开房间");
         eye.Click += (_, _) => { revealed = !revealed; ShowInvite(); };
         copy.Click += (_, _) =>
         {
@@ -61,6 +65,13 @@ public partial class Lobby : Window
         {
             maximizeGlyph.Kind = WindowState == WindowState.Maximized ? "restore" : "maximize";
             frame.Margin = WindowState == WindowState.Maximized ? SystemParameters.WindowResizeBorderThickness : new Thickness(0);
+            bool wasMinimized = timer.Interval == MinimizedInterval;
+            timer.Interval = WindowState == WindowState.Minimized ? MinimizedInterval : ForegroundInterval;
+            if (wasMinimized && WindowState != WindowState.Minimized && timer.IsEnabled)
+            {
+                nextDiagnostics = 0;
+                _ = RunActionAsync(RefreshRoom, "刷新失败");
+            }
         };
         export.Click += (_, _) => ExportLog();
         timer.Tick += (_, _) => _ = RunActionAsync(RefreshRoom, "刷新失败");
@@ -86,14 +97,12 @@ public partial class Lobby : Window
             e.Cancel = true;
             return;
         }
-        if (!starting)
-        {
-            e.Cancel = !TryStopTunnel();
-            return;
-        }
-        closeAfterStart = true;
+        if (!starting && !stopping && !tunnel.HasCore) return;
         e.Cancel = true;
-        status.Text = "正在完成准备并关闭大厅…";
+        closeAfterRoom = true;
+        status.Text = "正在结束联机并关闭大厅…";
+        if (starting) startCancellation!.Cancel();
+        else if (!stopping) _ = EndRoomAsync("已离开房间");
     }
 
     internal ContextMenu OpenGames()
@@ -200,7 +209,7 @@ public partial class Lobby : Window
         peerNotice.Text = rows.Length == 0 ? report : "";
         memberStatus.Text = snapshot?.Summary ?? "暂时无法读取成员，请查看网络诊断。";
         countBadge.Text = snapshot == null ? "待查询" : $"{players.Length} 人";
-        SetConnection(rows.Any(n => n.Local && n.Ip.Length > 0));
+        SetConnection(snapshot?.AssignedAddress != null);
     }
 
     internal void ShowDiagnostics(string connectors, string broadcast, NetworkReport.BroadcastCounts? counts)
@@ -217,26 +226,28 @@ public partial class Lobby : Window
 
     private async Task StartRoomAsync(bool hosting)
     {
-        if (starting || timer.IsEnabled || applyingUpdate) return;
-        starting = true;
+        if (starting || stopping || tunnel.HasCore || applyingUpdate || closeAfterRoom) return;
+        using var cancellation = new CancellationTokenSource();
+        startCancellation = cancellation;
         host.IsEnabled = join.IsEnabled = bootstrap.IsEnabled = games.IsEnabled = joinInvite.IsEnabled = false;
         try
         {
             var game = selectedGame;
             var room = hosting ? Room.Create(game, bootstrap.Text) : Room.Parse(game, joinInvite.Password, bootstrap.Text);
-            log.Write($"{(hosting ? "创建" : "加入")} {game.Id} 房间标识 {room.Network}；请求开启 UDP 广播中继");
+            log.Write($"{(hosting ? "创建" : "加入")} {game.Id} 房间标识 {room.Network}；UDP 广播中继 {(game.RelayBroadcast ? "请求开启" : "关闭")}");
             status.Text = "正在准备联机引擎…";
-            await Task.Run(() => tunnel.StartAsync(room, hosting));
-            if (closeAfterStart) return;
+            await Task.Run(() => tunnel.StartAsync(room, hosting, cancellation.Token));
+            if (closeAfterRoom) return;
             lastPeerReport = "";
             nextDiagnostics = 0;
             generation++;
             SetRoom(room, hosting);
-            connectorSummary.Text = broadcastSummary.Text = "正在查询…";
+            ShowDiagnostics("正在查询…", "正在查询…", null);
             status.Text = "组网进程已启动，正在查询节点。";
             memberStatus.Text = "正在查找房间成员…";
             timer.Start();
         }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (Exception error)
         {
             SetRoom(null);
@@ -244,11 +255,12 @@ public partial class Lobby : Window
         }
         finally
         {
-            starting = false;
+            startCancellation = null;
             host.IsEnabled = join.IsEnabled = joinInvite.IsEnabled = true;
-            if (closeAfterStart) Close();
+            if (closeAfterRoom) Close();
+            else if (!timer.IsEnabled && tunnel.HasCore) await EndRoomAsync(status.Text);
         }
-        if (closeAfterStart || !timer.IsEnabled) return;
+        if (closeAfterRoom || !timer.IsEnabled) return;
         _ = RunActionAsync(WatchCoreExitAsync, "读取内核退出状态失败");
         await RunActionAsync(RefreshRoom, "刷新失败");
     }
@@ -258,7 +270,7 @@ public partial class Lobby : Window
         int current = generation;
         int code = await tunnel.Exited;
         if (current == generation)
-            EndRoom($"EasyTier 已退出（{code}）。请检查内核文件和虚拟网卡后重试。");
+            await EndRoomAsync($"EasyTier 已退出（{code}）。请检查内核文件和虚拟网卡后重试。");
     }
 
     private async Task TogglePageAsync()
@@ -288,50 +300,34 @@ public partial class Lobby : Window
     {
         if (!timer.IsEnabled) return Task.CompletedTask;
         var peersTask = RefreshPeers();
-        return diagnosticsOpen || Environment.TickCount64 >= nextDiagnostics
+        return diagnosticsOpen && WindowState != WindowState.Minimized && Environment.TickCount64 >= nextDiagnostics
             ? Task.WhenAll(peersTask, RefreshDiagnostics())
             : peersTask;
     }
 
     private async Task<string> Fetch(string command, Func<string, string> render)
     {
-        try { return render(await tunnel.Query(command)); }
+        try { return await tunnel.Query(command, render); }
         catch (Exception error) { return $"查询失败（{command}） {SessionLog.Redact(error.Message)}"; }
     }
 
     private async Task RefreshPeers()
     {
-        if (inspecting) return;
+        if (inspecting || !timer.IsEnabled) return;
         int current = generation;
         inspecting = true;
         inspect.IsEnabled = false;
         try
         {
-            if (tunnel.HostAddress is { } address)
-            {
-                string message;
-                try
-                {
-                    message = HostNetwork.IsAssigned(address)
-                        ? $"本机虚拟 IP　{address}（Windows 网卡已就绪）"
-                        : $"正在配置本机虚拟网卡　{address}";
-                }
-                catch (System.Net.NetworkInformation.NetworkInformationException e)
-                {
-                    message = $"正在核实本机网卡地址 {address}（{e.ErrorCode}）";
-                }
-                if (message != localAddress.Text) { localAddress.Text = message; log.Write(message); }
-            }
+            var expected = tunnel.HostAddress;
             NetworkReport.PeerState? snapshot = null;
             string report = await Fetch("peer", json =>
             {
-                snapshot = NetworkReport.ReadPeers(json);
+                snapshot = NetworkReport.ReadPeers(json).CheckLocalAddress(expected, HostNetwork.IsAssigned);
                 return snapshot.Details;
             });
             if (current != generation) return;
-            ShowPeers(snapshot, report);
-            if (snapshot != null) RefreshChatConnection(snapshot);
-            status.Text = "每 4 秒刷新";
+            ApplyPeerReport(snapshot, report);
             if (report != lastPeerReport)
             {
                 log.Write(report);
@@ -340,8 +336,36 @@ public partial class Lobby : Window
         }
         finally
         {
-            if (current == generation) { inspecting = false; inspect.IsEnabled = timer.IsEnabled; }
+            if (current == generation)
+            {
+                inspecting = false;
+                inspect.IsEnabled = timer.IsEnabled;
+                if (refreshAfterInspection)
+                {
+                    refreshAfterInspection = false;
+                    _ = RunActionAsync(RefreshPeers, "刷新房间成员失败");
+                }
+            }
         }
+    }
+
+    internal void ApplyPeerReport(NetworkReport.PeerState? snapshot, string report)
+    {
+        ShowPeers(snapshot, report);
+        if (snapshot == null)
+        {
+            localAddress.Text = "";
+            SuspendChatForStaleRoster();
+            status.Text = "成员查询失败，正在重试…";
+            return;
+        }
+        if (localAddress.Text != snapshot.LocalStatus)
+        {
+            localAddress.Text = snapshot.LocalStatus;
+            log.Write(snapshot.LocalStatus);
+        }
+        RefreshChatConnection(snapshot);
+        status.Text = snapshot.AssignedAddress == null ? snapshot.LocalStatus : $"每 {timer.Interval.TotalSeconds:0} 秒刷新";
     }
 
     private async Task RefreshDiagnostics()
@@ -349,7 +373,7 @@ public partial class Lobby : Window
         if (readingDiagnostics) return;
         readingDiagnostics = true;
         int current = generation;
-        nextDiagnostics = Environment.TickCount64 + 32_000;
+        nextDiagnostics = Environment.TickCount64 + 12_000;
         try
         {
             NetworkReport.BroadcastCounts? counts = null;
@@ -382,25 +406,40 @@ public partial class Lobby : Window
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { status.Text = e.Message; }
     }
 
-    private bool TryStopTunnel()
+    private async Task EndRoomAsync(string message)
     {
-        try { tunnel.Stop(); return true; }
-        catch (Exception error) when (error is Win32Exception or InvalidOperationException or AggregateException)
-        {
-            ReportFailure("无法停止联机内核", error);
-            return false;
-        }
-    }
-
-    private void EndRoom(string message)
-    {
-        if (!TryStopTunnel()) return;
+        if (stopping) return;
+        stopping = true;
         generation++;
         timer.Stop();
+        inspecting = refreshAfterInspection = readingDiagnostics = false;
+        inspect.IsEnabled = leave.IsEnabled = false;
+        CloseChatConnection();
+        SetChatStatus("正在离开房间…", false);
+        status.Text = "正在停止联机内核…";
+        try { await tunnel.StopAsync(); }
+        catch (Exception error)
+        {
+            closeAfterRoom = false;
+            // Startup can fail before SetRoom has made the leave button available.
+            host.IsEnabled = join.IsEnabled = false;
+            leave.Visibility = Visibility.Visible;
+            SetConnection(false);
+            SetChatStatus("请重试离开房间", false);
+            ReportFailure("无法停止联机内核，请重试", error);
+            return;
+        }
+        finally
+        {
+            stopping = false;
+            leave.IsEnabled = true;
+        }
         log.Write(message);
-        inspecting = readingDiagnostics = false;
         SetRoom(null);
+        host.IsEnabled = join.IsEnabled = true;
         ResetMembers();
         status.Text = message;
+        // StopAsync may have completed synchronously inside the Closing event.
+        if (closeAfterRoom) _ = Dispatcher.InvokeAsync(Close);
     }
 }

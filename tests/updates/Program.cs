@@ -184,6 +184,21 @@ fallback.SetLength(2);
 await rejectsRange.DownloadAsync(target, fallback, null, CancellationToken.None);
 Check(rejectedRanges == 2 && fallback.ToArray().SequenceEqual(payload), "Invalid ranges are never appended");
 
+foreach (bool use416 in new[] { true, false })
+{
+    int responses = 0;
+    using var inconsistent = new GitHubUpdates(new Reply(request =>
+    {
+        Check(++responses <= 4, "A repeated range rejection should stop after one restart");
+        if (request.Headers.Range is null) return Part(0, 1);
+        Check(request.Headers.Range.ToString() == "bytes=2-", "Only the remaining data is requested");
+        return use416 ? new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable) : Part(1, 3);
+    }));
+    using var partial = new MemoryStream();
+    await ExpectInvalid(() => inconsistent.DownloadAsync(target, partial, null, CancellationToken.None));
+    Check(responses == 4, "A second 416 or mismatched 206 cannot restart the same download again");
+}
+
 using var corrupt = new GitHubUpdates(new Reply(_ =>
     new(HttpStatusCode.OK) { Content = new ByteArrayContent([0, 0, 0, 0]) }));
 using var invalid = new MemoryStream();

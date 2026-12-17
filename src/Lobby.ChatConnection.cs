@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Net.Sockets;
 
 namespace GameLobby;
@@ -17,31 +16,23 @@ public partial class Lobby
     {
         if (currentRoom is not { } room) return;
         var local = snapshot.Nodes.FirstOrDefault(member => member.Local);
-        var address = ParseChatAddress(local?.Ip);
-        try
+        if (local == null || snapshot.AssignedAddress is not { } assignedAddress)
         {
-            if (local == null || address == null || !HostNetwork.IsAssigned(address))
-            {
-                CloseChatConnection();
-                SetChatStatus("正在等待本机虚拟 IP…", false);
-                return;
-            }
-        }
-        catch (NetworkInformationException)
-        {
-            if (roomChat == null) SetChatStatus("正在确认本机虚拟 IP…", false);
+            CloseChatConnection();
+            SetChatStatus("正在等待本机虚拟 IP…", false);
             return;
         }
 
         var peers = new Dictionary<IPAddress, string>();
         foreach (var member in snapshot.Nodes)
         {
-            if (member.Local || member.Shared || ParseChatAddress(member.Ip) is not { } peer || peer.Equals(address))
+            if (member.Local || member.Shared || NetworkReport.ParseAddress(member.Ip) is not { } peer ||
+                peer.Equals(assignedAddress))
                 continue;
             peers.TryAdd(peer, string.IsNullOrWhiteSpace(member.Name) ? peer.ToString() : member.Name);
         }
 
-        if (!address.Equals(chatAddress))
+        if (!assignedAddress.Equals(chatAddress))
         {
             CloseChatConnection();
             int current = generation;
@@ -49,7 +40,7 @@ public partial class Lobby
             RoomChat? connection = null;
             try
             {
-                connection = new RoomChat(address, room.Secret,
+                connection = new RoomChat(assignedAddress, room.Secret,
                     message =>
                     {
                         _ = Dispatcher.InvokeAsync(() =>
@@ -62,8 +53,9 @@ public partial class Lobby
                     {
                         _ = Dispatcher.InvokeAsync(() =>
                         {
-                            if (current == generation && connection != null && ReferenceEquals(roomChat, connection))
-                                _ = RunActionAsync(RefreshPeers, "刷新房间成员失败");
+                            if (current != generation || connection == null || !ReferenceEquals(roomChat, connection)) return;
+                            if (inspecting) refreshAfterInspection = true;
+                            else _ = RunActionAsync(RefreshPeers, "刷新房间成员失败");
                         });
                     });
             }
@@ -73,7 +65,7 @@ public partial class Lobby
                 return;
             }
             roomChat = connection;
-            chatAddress = address;
+            chatAddress = assignedAddress;
             chatName = name;
             chatPeerCount = -1;
         }
@@ -84,18 +76,21 @@ public partial class Lobby
         SetChatStatus(chatPeerCount > 0 ? "可向房间成员发送消息" : "房间里只有你", true);
     }
 
-    private static IPAddress? ParseChatAddress(string? text) =>
-        IPAddress.TryParse(text, out var address) && address.AddressFamily == AddressFamily.InterNetwork &&
-        !address.Equals(IPAddress.Any) && !address.Equals(IPAddress.Broadcast) && !IPAddress.IsLoopback(address)
-            ? address : null;
+    private void SuspendChatForStaleRoster()
+    {
+        CloseChatConnection();
+        SetChatStatus("正在重新获取房间成员…", false);
+    }
 
-    private ChatSubmission? SubmitChat(string text)
+    private ChatSubmission? SubmitChat(string text, Action<int, int> reportProgress)
     {
         if (currentRoom == null) return null;
         var connection = roomChat;
         int recipients = chatPeerCount;
         var message = new ChatMessage(chatName.Length == 0 ? "本机" : chatName, text, DateTimeOffset.Now);
-        return new(message, recipients, connection != null && recipients > 0 ? connection.SendAsync(text) : Task.FromResult(0));
+        if (connection == null || recipients == 0) return new(message, 0, Task.FromResult(0));
+        var progress = recipients > 1 ? new Progress<int>(count => reportProgress(count, recipients)) : null;
+        return new(message, recipients, connection.SendAsync(text, progress));
     }
 
     private void CloseChatConnection()

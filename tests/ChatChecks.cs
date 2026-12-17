@@ -56,10 +56,11 @@ internal static class ChatChecks
                 "A peer with another room secret receives no chat or delivery acknowledgment");
         }
         await CheckOrderedDeliveryAsync(first, second, roomSecret);
+        await CheckQueuedTimeoutAsync(second, first, roomSecret);
         if (!OperatingSystem.IsMacOS())
             await CheckSlowPeerIsolationAsync(first, second, IPAddress.Parse("127.0.0.3"), roomSecret);
         else Console.WriteLine("The three-address slow-peer scenario is skipped on macOS without extra loopback aliases.");
-        Console.WriteLine("Room chat delivery, roster discovery, room isolation and sequential sends passed.");
+        Console.WriteLine("Room chat delivery, roster discovery, room isolation, ordered sends and queue deadlines passed.");
     }
 
     private static async Task CheckOrderedDeliveryAsync(IPAddress first, IPAddress second, string roomSecret)
@@ -96,6 +97,29 @@ internal static class ChatChecks
         finally { confirmFirst.Set(); }
     }
 
+    private static async Task CheckQueuedTimeoutAsync(IPAddress first, IPAddress slow, string roomSecret)
+    {
+        int port = FreePort(first);
+        await using var sender = new RoomChat(first, roomSecret, _ => { }, port);
+        sender.UpdatePeers(new Dictionary<IPAddress, string> { [slow] = "Waiting-PC" });
+        using (var listener = new TcpListener(slow, port))
+        {
+            listener.Start();
+            var firstSend = sender.SendAsync("第一条");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(9));
+            using var stalled = await listener.AcceptTcpClientAsync(timeout.Token);
+            var results = await Task.WhenAll(firstSend, sender.SendAsync("第二条"), sender.SendAsync("第三条"))
+                .WaitAsync(timeout.Token);
+            Check(results.All(count => count == 0), "Queue wait counts toward each six-second handshake deadline");
+        }
+
+        var messages = new ConcurrentQueue<ChatMessage>();
+        await using var receiver = new RoomChat(slow, roomSecret, messages.Enqueue, port);
+        receiver.UpdatePeers(new Dictionary<IPAddress, string> { [first] = "Ming-PC" });
+        Check(await sender.SendAsync("重新连接") == 1 && messages.Single().Text == "重新连接",
+            "A peer can receive the next message immediately after recovering");
+    }
+
     private static async Task CheckSlowPeerIsolationAsync(IPAddress first, IPAddress second, IPAddress slow, string roomSecret)
     {
         var received = new ConcurrentQueue<string>();
@@ -112,11 +136,14 @@ internal static class ChatChecks
         sender.UpdatePeers(new Dictionary<IPAddress, string> { [second] = "Nova", [slow] = "Waiting-PC" });
         receiver.UpdatePeers(new Dictionary<IPAddress, string> { [first] = "Ming-PC" });
 
-        var firstSend = sender.SendAsync("第一条");
+        var partial = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstSend = sender.SendAsync("第一条", new Progress<int>(count => partial.TrySetResult(count)));
         using var connectionTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var stalledConnection = await slowListener.AcceptTcpClientAsync(connectionTimeout.Token);
         var secondSend = sender.SendAsync("第二条");
         await arrived.Task.WaitAsync(connectionTimeout.Token);
+        Check(await partial.Task.WaitAsync(connectionTimeout.Token) == 1 && !firstSend.IsCompleted,
+            "Healthy peer confirmation is reported while another peer is still waiting");
         Check(!firstSend.IsCompleted && !secondSend.IsCompleted && received.SequenceEqual(["第一条", "第二条"]),
             "A peer that stalls the chat handshake does not delay consecutive sends to healthy peers");
 
