@@ -34,11 +34,20 @@ jobs:
           Expand-Archive $archive "$env:RUNNER_TEMP/engine"
           $core = Get-ChildItem "$env:RUNNER_TEMP/engine" -Recurse -Filter easytier-core.exe
           $help = & $core.FullName --help | Out-String
-          foreach ($flag in '--dhcp','--network-name','--peers','--rpc-portal','--enable-udp-broadcast-relay','ET_NETWORK_SECRET') {
+          foreach ($flag in '--dhcp','--network-name','--hostname','--peers','--rpc-portal','--enable-udp-broadcast-relay','ET_NETWORK_SECRET') {
             if (!$help.Contains($flag)) { throw "Missing option $flag" }
           }
           & (Join-Path $core.DirectoryName 'easytier-cli.exe') peer --help
           if ($LASTEXITCODE) { throw 'Missing peer diagnostics' }
+      - name: Check packaged engine startup and shutdown
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $probe = Start-Process -FilePath (Resolve-Path 'dist/GameLobby-win-x64.exe').Path -ArgumentList '--check-engine' -Wait -PassThru
+          if ($probe.ExitCode -ne 0) {
+            Get-Content "$env:LOCALAPPDATA/EasyTierGameLobby/Logs/lobby-*.log" -ErrorAction SilentlyContinue
+            throw "Packaged engine check failed ($($probe.ExitCode))"
+          }
       - run: dotnet run --project tests/window/WindowChecks.csproj -- --update-package dist/GameLobby-win-x64.exe
       - name: Generate update manifest
         shell: pwsh

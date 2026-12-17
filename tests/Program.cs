@@ -24,6 +24,9 @@ foreach (string id in new[] { "MCLAN", "CUSTOM" })
 {
     var profile = GameProfile.All.Single(g => g.Id == id);
     var moduleRoom = Room.Create(profile);
+    if (Room.ParseInvite(moduleRoom.Invite.ToLowerInvariant()).Game != profile ||
+        Room.ParseInvite($"GL1-{id}-{moduleRoom.Secret}").Game != profile)
+        throw new Exception("Invitation module detection failed.");
     if (Room.Parse(profile, moduleRoom.Invite).Network != moduleRoom.Network)
         throw new Exception($"Invite round trip failed for {id}.");
     foreach (var other in GameProfile.All.Where(g => g != profile))
@@ -49,6 +52,7 @@ using (var payload = new MemoryStream("abd"u8.ToArray()))
     if (!rejected) throw new Exception("Unexpected archive was accepted.");
 }
 Console.WriteLine("Engine archive integrity checks passed.");
+EngineChecks.Run();
 
 var localOnly = """[{"hostname":"self","cost":"Local","ipv4":"10.0.0.1"},{"hostname":"PublicServer_test","cost":"p2p","ipv4":""}]""";
 if (!NetworkReport.Peers(localOnly).Contains("尚未发现队友") ||
@@ -58,16 +62,46 @@ if (!NetworkReport.Peers(pair).Contains("已发现 1") || !NetworkReport.Peers(p
     throw new Exception("Remote peer missing");
 var joined = NetworkReport.ReadPeers(pair);
 var localIp = System.Net.IPAddress.Parse("10.0.0.1");
+HostNetwork.Binding vpn = new("old", localIp, 24, HostNetwork.AddressState.Ready);
+var adapter = vpn with { Interface = "new" };
+if (HostNetwork.Check(localIp, [vpn], [vpn]) != HostNetwork.AddressState.Conflict ||
+    HostNetwork.Check(localIp, [], [vpn, adapter]) != HostNetwork.AddressState.Conflict ||
+    HostNetwork.Check(localIp, [vpn], []) != HostNetwork.AddressState.Pending ||
+    HostNetwork.Check(localIp, [vpn], [adapter with { State = HostNetwork.AddressState.Pending }]) != HostNetwork.AddressState.Pending ||
+    HostNetwork.Check(localIp, [], [adapter with { State = HostNetwork.AddressState.Conflict }]) != HostNetwork.AddressState.Conflict ||
+    HostNetwork.Check(localIp, [vpn], [adapter]) != HostNetwork.AddressState.Ready ||
+    joined.CheckLocalAddress(null, _ => HostNetwork.AddressState.Conflict) is not { HasAddressConflict: true, AssignedAddress: null })
+    throw new Exception("Existing, tentative and overlapping network adapters must not enable chat");
 int checks = 0;
-var confirmed = joined.CheckLocalAddress(null, address => { checks++; return address.Equals(localIp); });
+var confirmed = joined.CheckLocalAddress(null, address => { checks++; return address.Equals(localIp) ? HostNetwork.AddressState.Ready : HostNetwork.AddressState.Pending; });
+var solo = NetworkReport.ReadPeers(localOnly).CheckLocalAddress(null, _ => HostNetwork.AddressState.Ready);
+var pendingFriend = NetworkReport.ReadPeers(pair.Replace("10.0.0.2", "")).CheckLocalAddress(null, _ => HostNetwork.AddressState.Ready);
+var ambiguous = NetworkReport.ReadPeers("""
+    [{"hostname":"self","cost":"Local","ipv4":"10.0.0.1"},
+     {"hostname":"duplicate-a","cost":"p2p","ipv4":"10.0.0.2"},
+     {"hostname":"duplicate-b","cost":"p2p","ipv4":"10.0.0.2"},
+     {"hostname":"same-as-self","cost":"p2p","ipv4":"10.0.0.1"},
+     {"hostname":"GLHost-PC","cost":"relay(2)","ipv4":"10.0.0.3"}]
+    """).CheckLocalAddress(null, _ => HostNetwork.AddressState.Ready);
+if (solo.Players.Length != 1 || solo.WaitingCount != 0 || solo.ChatTargets.Count != 0 ||
+    !solo.RoomLabel.Contains("等待好友") || solo.HasTeammates ||
+    pendingFriend.Players.Length != 2 || pendingFriend.WaitingCount != 1 ||
+    pendingFriend.ChatTargets.Count != 0 || !pendingFriend.RoomLabel.Contains("正在加入") ||
+    ambiguous.ChatTargets.Count != 1 || ambiguous.WaitingCount != 3 ||
+    ambiguous.ChatTargets.Values.Single() != "房主 · PC" || !ambiguous.HasTeammates ||
+    !confirmed.HasTeammates || !confirmed.RoomLabel.Contains("已发现 1"))
+    throw new Exception("Roster, room indicator and chat destinations disagree");
+if (Room.ShareAddress(localIp, "") != "10.0.0.1" || Room.ShareAddress(localIp, " 25565 ") != "10.0.0.1:25565" ||
+    new[] { "00000", "65536", "100000", "-2", "1:2" }.Any(text => Room.ShareAddress(localIp, text) != null))
+    throw new Exception("Game address sharing accepted an invalid port");
 if (checks != 1 || !localIp.Equals(confirmed.AssignedAddress) || !confirmed.Summary.Contains("已发现 1") ||
     !confirmed.LocalStatus.Contains("已就绪"))
     throw new Exception("A guest's local adapter should be checked once for both lobby and chat");
 foreach (var pending in new[] {
-    joined.CheckLocalAddress(localIp, _ => false),
-    joined.CheckLocalAddress(System.Net.IPAddress.Parse("10.1.0.1"), _ => true),
+    joined.CheckLocalAddress(localIp, _ => HostNetwork.AddressState.Pending),
+    joined.CheckLocalAddress(System.Net.IPAddress.Parse("10.1.0.1"), _ => HostNetwork.AddressState.Ready),
     joined.CheckLocalAddress(null, _ => throw new System.Net.NetworkInformation.NetworkInformationException()),
-    NetworkReport.ReadPeers(pair.Replace("10.0.0.1", "0.0.0.0")).CheckLocalAddress(null, _ => true) })
+    NetworkReport.ReadPeers(pair.Replace("10.0.0.1", "0.0.0.0")).CheckLocalAddress(null, _ => HostNetwork.AddressState.Ready) })
     if (pending.AssignedAddress != null || pending.Summary.Contains("可进入游戏") || pending.LocalStatus.Length == 0)
         throw new Exception("A missing, mismatched or unverified local address must keep the room pending");
 if (!NetworkReport.Broadcast("""[{"name":"udp_broadcast_relay_packets_forwarded","value":3}]""").Contains("转发 3"))

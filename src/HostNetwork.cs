@@ -7,14 +7,34 @@ namespace GameLobby;
 
 internal static class HostNetwork
 {
-    private static IEnumerable<UnicastIPAddressInformation> ActiveAddresses() =>
+    internal enum AddressState { Pending, Ready, Conflict }
+    internal readonly record struct Binding(string Interface, IPAddress Address, int Prefix, AddressState State);
+
+    internal static Binding[] Capture() =>
         NetworkInterface.GetAllNetworkInterfaces()
             .Where(n => n.OperationalStatus == OperationalStatus.Up)
-            .SelectMany(n => n.GetIPProperties().UnicastAddresses)
-            .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork);
+            .SelectMany(n => n.GetIPProperties().UnicastAddresses
+                .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
+                .Select(a => new Binding(n.Id, a.Address, a.PrefixLength, OperatingSystem.IsWindows()
+                    ? a.DuplicateAddressDetectionState switch
+                    {
+                        DuplicateAddressDetectionState.Preferred => AddressState.Ready,
+                        DuplicateAddressDetectionState.Duplicate => AddressState.Conflict,
+                        _ => AddressState.Pending
+                    }
+                    : AddressState.Ready)))
+            .ToArray();
 
-    public static IPAddress Choose() =>
-        Choose(ActiveAddresses().Select(a => (a.Address, a.PrefixLength)).ToArray());
+    // A pre-existing VPN binding, a duplicate or a tentative address cannot
+    // establish that the adapter for this session is ready.
+    internal static AddressState Check(IPAddress ip, Binding[] before, Binding[] now)
+    {
+        var matches = now.Where(b => b.Address.Equals(ip)).ToArray();
+        if (matches.Length == 0) return AddressState.Pending;
+        if (matches.Length > 1 || before.Any(b => b.Interface == matches[0].Interface && b.Address.Equals(ip)))
+            return AddressState.Conflict;
+        return matches[0].State;
+    }
 
     internal static IPAddress Choose((IPAddress Address, int Prefix)[] existing)
     {
@@ -47,6 +67,4 @@ internal static class HostNetwork
         }
         throw new InvalidOperationException("本机已有网络覆盖了候选房间网段。请检查其他 VPN 或虚拟网卡。");
     }
-
-    public static bool IsAssigned(IPAddress address) => ActiveAddresses().Any(a => a.Address.Equals(address));
 }

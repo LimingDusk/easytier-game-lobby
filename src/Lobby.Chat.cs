@@ -195,6 +195,26 @@ public partial class Lobby
         finally { pending = null; }
     }
 
+    private void MessageBodyFocused(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (sender is TextBox body && Mouse.LeftButton != MouseButtonState.Pressed)
+        {
+            body.SelectAll();
+            body.BringIntoView();
+        }
+    }
+
+    private void NavigateMessages(object sender, KeyEventArgs e)
+    {
+        if (Keyboard.Modifiers != ModifierKeys.None || e.Key is not (Key.Up or Key.Down) ||
+            sender is not TextBox { DataContext: ChatLine line }) return;
+        int target = chatMessages.Items.IndexOf(line) + (e.Key == Key.Up ? -1 : 1);
+        if (target >= 0 && target < chatMessages.Items.Count &&
+            chatMessages.ItemContainerGenerator.ContainerFromIndex(target) is ContentPresenter item &&
+            chatMessages.ItemTemplate.FindName("messageBody", item) is TextBox body)
+            e.Handled = body.Focus();
+    }
+
     private async void CopyChatMessage(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { DataContext: ChatLine line, Content: Glyph { Kind: "copy" } icon } button) return;

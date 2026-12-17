@@ -8,6 +8,9 @@ internal static class UpdateRestart
     private const string ReadyOption = "--update-ready";
     private const string EventPrefix = @"Local\EasyTierGameLobby.UpdateReady.";
 
+    internal static bool SkipRedirect(string[] args, bool shiftPressed) =>
+        shiftPressed || args is ["--no-redirect"];
+
     internal static EventWaitHandle? OpenReadySignal(string[] args)
     {
         if (args.Length != 2 || args[0] != ReadyOption || !Guid.TryParseExact(args[1], "N", out var id))

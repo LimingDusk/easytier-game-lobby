@@ -20,6 +20,8 @@ internal sealed class Tunnel(SessionLog log, string? engineDirectory = null) : I
     private static readonly string[] LogTopics = ["broadcast", "WinDivert", "error", "failed", "conflict", "timeout", "panic"];
     // The lobby serializes start, query submission and stop. Each exit task belongs to one child process.
     private CoreProcess? core;
+    private string? sessionDirectory;
+    public HostNetwork.Binding[] InitialBindings { get; private set; } = [];
 
     public bool HasCore => core != null;
     public IPAddress? HostAddress => core?.HostAddress;
@@ -27,7 +29,7 @@ internal sealed class Tunnel(SessionLog log, string? engineDirectory = null) : I
 
     private ProcessStartInfo Tool(string file, params string[] args)
     {
-        string directory = engineDirectory ??= EngineBundle.Locate();
+        string directory = sessionDirectory ?? throw new InvalidOperationException("未准备联机内核。");
         string path = Path.Combine(directory, file);
         if (!File.Exists(path))
             throw new FileNotFoundException($"缺少 {file}。请将 EasyTier 安装到 {directory}。");
@@ -50,7 +52,9 @@ internal sealed class Tunnel(SessionLog log, string? engineDirectory = null) : I
         cancellationToken.ThrowIfCancellationRequested();
         if (core != null) throw new InvalidOperationException("请先离开当前房间。");
 
-        var address = hosting ? HostNetwork.Choose() : null;
+        sessionDirectory = engineDirectory ?? EngineBundle.Locate();
+        InitialBindings = HostNetwork.Capture();
+        var address = hosting ? HostNetwork.Choose(InitialBindings.Select(b => (b.Address, b.Prefix)).ToArray()) : null;
         log.Write("引导节点 " + room.Bootstrap);
         if (address != null) log.Write($"房主虚拟网卡申请地址 {address}/24");
 
@@ -66,12 +70,27 @@ internal sealed class Tunnel(SessionLog log, string? engineDirectory = null) : I
         throw new InvalidOperationException($"内核监听端口连续 {MaxStartAttempts} 次绑定失败，请稍后重试。");
     }
 
-    private async Task<bool> TryStartAsync(Room room, bool hosting, IPAddress? address, CancellationToken cancellationToken)
+    // Exercise the packaged core and CLI using only their loopback RPC endpoint.
+    public async Task CheckEngineAsync(CancellationToken cancellationToken)
+    {
+        sessionDirectory = engineDirectory ?? EngineBundle.Locate();
+        var room = Room.Create(Games.GameProfile.All[0], "tcp://127.0.0.1:1");
+        var ip = IPAddress.Parse("10.126.126.1");
+        if (!await TryStartAsync(room, true, ip, cancellationToken, isolated: true))
+            throw new IOException("内核自检端口冲突。");
+        var report = await Query("peer", json =>
+            NetworkReport.ReadPeers(json).Nodes.Any(n => n.Local && n.Ip == ip.ToString()) ? "ok" : "");
+        if (report != "ok") throw new InvalidDataException("内核自检未返回本机节点。");
+        await StopAsync();
+    }
+
+    private async Task<bool> TryStartAsync(Room room, bool hosting, IPAddress? address,
+        CancellationToken cancellationToken, bool isolated = false)
     {
         IPEndPoint portal;
         int fakeTcpPort;
         using (var rpcProbe = new TcpListener(IPAddress.Loopback, 0))
-        using (var fakeTcpProbe = new TcpListener(IPAddress.Any, 0))
+        using (var fakeTcpProbe = new TcpListener(isolated ? IPAddress.Loopback : IPAddress.Any, 0))
         {
             rpcProbe.Start();
             fakeTcpProbe.Start();
@@ -80,20 +99,32 @@ internal sealed class Tunnel(SessionLog log, string? engineDirectory = null) : I
         }
 
         string instanceName = $"game-lobby-{Guid.NewGuid():N}";
-        // EasyTier 2.6.4 advertises the configured FakeTCP port verbatim, even when it is zero.
         var info = Tool("easytier-core.exe", "--network-name", room.Network, "--instance-name", instanceName,
-            "--rpc-portal", portal.ToString(), "--listeners", $"faketcp:{fakeTcpPort}",
-            "tcp:0", "udp:0", "wg:0", "quic:0", "ws:0", "wss:0",
-            "--console-log-level", "warn", "--dhcp", hosting ? "false" : "true");
+            "--rpc-portal", portal.ToString(), "--console-log-level", "warn", "--dhcp", hosting ? "false" : "true");
+        if (isolated)
+        {
+            foreach (var key in info.Environment.Keys.Where(k => k.StartsWith("ET_", StringComparison.OrdinalIgnoreCase)).ToArray())
+                info.Environment.Remove(key);
+            foreach (string arg in new[] { "--no-tun", "--use-smoltcp", "--no-listener", "--private-mode", "true",
+                "--disable-upnp", "--disable-p2p", "--disable-ipv6", "--stun-servers", "--stun-servers-v6" })
+                info.ArgumentList.Add(arg);
+        }
+        else
+        {
+            // EasyTier advertises the configured FakeTCP port verbatim, even when it is zero.
+            foreach (string arg in new[] { "--listeners", $"faketcp:{fakeTcpPort}", "tcp:0", "udp:0", "wg:0",
+                "quic:0", "ws:0", "wss:0", "--peers", room.Bootstrap })
+                info.ArgumentList.Add(arg);
+            if (room.Game.RelayBroadcast) info.ArgumentList.Add("--enable-udp-broadcast-relay");
+        }
         if (address != null)
         {
+            info.ArgumentList.Add("--hostname");
+            info.ArgumentList.Add(NetworkReport.HostPrefix + Environment.MachineName);
             info.ArgumentList.Add("--ipv4");
             info.ArgumentList.Add($"{address}/24");
         }
-        info.ArgumentList.Add("--peers");
-        info.ArgumentList.Add(room.Bootstrap);
         info.Environment["ET_NETWORK_SECRET"] = room.Secret;
-        if (room.Game.RelayBroadcast) info.ArgumentList.Add("--enable-udp-broadcast-relay");
 
         var process = new Process { StartInfo = info };
         bool listenFailed = false, portInUse = false;

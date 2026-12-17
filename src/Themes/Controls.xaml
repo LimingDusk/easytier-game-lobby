@@ -129,7 +129,7 @@
     </Style>
     <Style x:Key="ChatMessageBody" TargetType="TextBox">
         <Setter Property="IsReadOnly" Value="True"/>
-        <Setter Property="IsTabStop" Value="False"/>
+        <Setter Property="IsTabStop" Value="True"/>
         <Setter Property="IsUndoEnabled" Value="False"/>
         <Setter Property="TextWrapping" Value="Wrap"/>
         <Setter Property="Foreground" Value="{DynamicResource Ink}"/>

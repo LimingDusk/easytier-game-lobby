@@ -132,7 +132,8 @@ public partial class Lobby
         catch (Exception error) when (UpdateFailure(error))
         {
             nextAction = "重试更新";
-            if (error is HttpRequestException { StatusCode: HttpStatusCode.NotFound or HttpStatusCode.Gone })
+            if (error is NewerUpdateInstalledException or
+                HttpRequestException { StatusCode: HttpStatusCode.NotFound or HttpStatusCode.Gone })
                 offeredUpdate = null;
             status.Text = UpdateFailureMessage(error);
             LogUpdateFailure("安装更新", error);

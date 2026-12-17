@@ -35,11 +35,20 @@ internal sealed record Room
 
     public static Room Parse(GameProfile game, string input, string legacyBootstrap = "")
     {
+        var room = ParseInvite(input, legacyBootstrap);
+        if (room.Game != game) throw new FormatException($"请切换到「{room.Game.Name}」再加入。");
+        return room;
+    }
+
+    public static Room ParseInvite(string input, string legacyBootstrap = "")
+    {
         var fields = input.Trim().Split('|', 2);
         var parts = fields[0].ToUpperInvariant().Split('-');
-        if (parts.Length != 3 || parts[1] != game.Id ||
+        if (parts.Length != 3 ||
             !Regex.IsMatch(parts[2], @"\A[0-9A-F]{32}\z"))
-            throw new FormatException("邀请码无效，请复制当前游戏的完整邀请码。");
+            throw new FormatException("邀请码无效，请复制完整邀请码。");
+        var game = GameProfile.All.FirstOrDefault(candidate => candidate.Id == parts[1])
+            ?? throw new FormatException("当前版本不支持此邀请码的游戏模块。");
         return (parts[0], fields.Length) switch
         {
             ("GL2", 2) when !string.IsNullOrWhiteSpace(fields[1]) => new(game, parts[2], fields[1]),
@@ -47,6 +56,14 @@ internal sealed record Room
                 string.IsNullOrWhiteSpace(legacyBootstrap) ? LegacyBootstrap : legacyBootstrap),
             _ => throw new FormatException("邀请码格式不完整或版本不受支持，请重新复制。")
         };
+    }
+
+    internal static string? ShareAddress(System.Net.IPAddress address, string input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return address.ToString();
+        return ushort.TryParse(input.Trim(), System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture, out var port) && port > 0
+            ? $"{address}:{port}" : null;
     }
 
     private static string NormalizeBootstrap(string input)

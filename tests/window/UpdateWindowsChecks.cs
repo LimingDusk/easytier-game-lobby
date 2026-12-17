@@ -37,6 +37,11 @@ internal static class UpdateWindowsChecks
 
     internal static void Run(string fixture)
     {
+        if (UpdateRestart.SkipRedirect([], false) || !UpdateRestart.SkipRedirect([], true) ||
+            !UpdateRestart.SkipRedirect(["--no-redirect"], false) ||
+            UpdateRestart.SkipRedirect(["--no-redirect", "unexpected"], false))
+            throw new InvalidOperationException("A recovery launch should skip redirection only when requested.");
+
         string path = Path.GetFullPath(fixture);
         string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         string sandbox = Path.Combine(programFiles, "EasyTierGameLobbyUpdateChecks-" + Guid.NewGuid().ToString("N"));
@@ -66,6 +71,12 @@ internal static class UpdateWindowsChecks
                 package = new(tag, source.Length, Convert.ToHexString(SHA256.HashData(source)));
 
             string installedCache = LauncherCache(sandbox, original);
+            string receipt = Path.Combine(installedCache, "installed.json");
+            using (var record = UpdateFiles.CreateFile(receipt, FileMode.CreateNew))
+                JsonSerializer.Serialize(record, new UpdatePackage("v2147483647.0.0", 1, new string('B', 64)));
+            CheckConfirmedTarget(installation, package, newerInstalled: false);
+            File.Delete(receipt);
+
             string abandoned = CacheFile(installedCache, 1, "package.download");
             using var pause = new CancellationTokenSource();
             using (var first = new GitHubUpdates(new Reply(_ =>
@@ -128,12 +139,42 @@ internal static class UpdateWindowsChecks
             using (var record = JsonDocument.Parse(File.ReadAllText(Path.Combine(installedCache, "installed.json"))))
                 if (!record.RootElement.EnumerateObject().Select(property => property.Name).ToHashSet().SetEquals(["Tag", "Size", "Sha256"]))
                     throw new InvalidOperationException("The launcher receipt changed its legacy schema.");
+            CheckConfirmedTarget(installation, new UpdatePackage("v0.0.0-alpha.2", 1, new string('C', 64)), newerInstalled: true);
             CheckAlternateLauncher(sandbox, original, path, package, installedPath);
             if (File.ReadAllText(original) != "original")
                 throw new InvalidOperationException("The original launcher was modified.");
             Console.WriteLine("Protected Windows installation, resume, cache cleanup, failed checksum and relaunch across launcher locations passed.");
         }
         finally { Directory.Delete(sandbox, recursive: true); }
+    }
+
+    // An old launcher's offer can race another instance's completed installation.
+    // A stale receipt must never change the URL, even on the second attempt.
+    private static void CheckConfirmedTarget(UpdateInstallation installation, UpdatePackage confirmed, bool newerInstalled)
+    {
+        int requests = 0;
+        using var offline = new GitHubUpdates(new Reply(request =>
+        {
+            requests++;
+            if (request.RequestUri?.AbsoluteUri !=
+                $"{GitHubUpdates.RepositoryUrl}/releases/download/{Uri.EscapeDataString(confirmed.Tag)}/{GitHubUpdates.AssetName}")
+                throw new InvalidOperationException("The installed receipt changed the confirmed download target.");
+            return new(HttpStatusCode.Gone);
+        }));
+        for (int i = 0; i < 2; i++)
+        {
+            try
+            {
+                int pid = installation.ApplyAsync(offline, confirmed, null, CancellationToken.None).GetAwaiter().GetResult();
+                using var child = Process.GetProcessById(pid);
+                VerifyAndClose(child);
+                throw new InvalidOperationException("An unexpected update was launched.");
+            }
+            catch (HttpRequestException error) when (!newerInstalled && error.StatusCode == HttpStatusCode.Gone) { }
+            catch (NewerUpdateInstalledException) when (newerInstalled) { }
+        }
+        if (requests != (newerInstalled ? 0 : 2))
+            throw new InvalidOperationException("Only a verified, newer installation should prevent the confirmed download.");
     }
 
     private static string CacheFile(string cache, byte value, string name, bool old = true)
@@ -171,6 +212,7 @@ internal static class UpdateWindowsChecks
         using (var recovered = moved.TryLaunchInstalledUpdate() ??
             throw new InvalidOperationException("A false product version blocked a valid older receipt."))
             VerifyAndClose(recovered, installedPath);
+        CheckConfirmedTarget(moved, new UpdatePackage("v0.0.0-alpha.2", 1, new string('C', 64)), newerInstalled: false);
 
         File.Delete(alternateReceipt);
         using (var receipt = UpdateFiles.CreateFile(alternateReceipt, FileMode.CreateNew))

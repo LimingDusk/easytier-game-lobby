@@ -91,10 +91,11 @@ internal static class WindowChecks
                     i < names.Length ? names[i] : $"PC-{i+1}", $"10.126.126.{i+1}",
                     i == 0 ? "Local" : i == 4 ? "relay(2)" : "p2p"))
                     .Append(new("PublicServer_DreamLife", "", "p2p")).ToArray();
-                var snapshot = new NetworkReport.PeerState("", nodes).CheckLocalAddress(null, _ => true);
+                var snapshot = new NetworkReport.PeerState(nodes).CheckLocalAddress(null, _ => HostNetwork.AddressState.Ready);
                 window.ShowPeers(snapshot, snapshot.Details);
                 Layout();
-                Check(window.roomState.Text.Contains("房间已连接"), "Only a verified adapter is shown as connected");
+                Check(window.roomState.Text.Contains(count > 1 ? $"已发现 {count-1} 位队友" : "等待好友") &&
+                      window.copyAddress.IsEnabled, "The lobby distinguishes local readiness from teammate discovery");
                 Check(window.members.table.Items.Count == count && window.countBadge.Text == $"{count} 人", "Roster size");
                 Check(window.diagnosticNodes.table.Items.Count == count + 1, "Diagnostic roster");
             }
@@ -126,7 +127,12 @@ internal static class WindowChecks
             window.SetRoom(room, true);
             window.updateButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             Check(window.status.Text == "离开房间后可以安装更新。", "An update cannot interrupt a room");
-            window.status.Text = "每 4 秒刷新";
+            Roster(1);
+            var awaiting = NetworkReport.ReadPeers("""[{"hostname":"self","cost":"Local","ipv4":"10.126.126.1"},{"hostname":"friend","cost":"p2p","ipv4":""}]""")
+                .CheckLocalAddress(null, _ => HostNetwork.AddressState.Ready);
+            window.ShowPeers(awaiting, awaiting.Details);
+            Check(window.roomState.Text.Contains("好友正在加入") && window.countBadge.Text == "2 人" &&
+                  window.status.Text == "离开房间后可以安装更新。", "A waiting teammate isn't shown as absent");
             Check(!window.invite.Text.Contains(room.Secret) && !window.host.IsVisible && window.copy.IsVisible, "Private invitation");
             window.Activate();
             Layout();
@@ -177,10 +183,11 @@ internal static class WindowChecks
             window.ApplyPeerReport(null, "测试成员查询超时");
             Check(window.chatInput.Text == "还没发送的草稿" && window.chatInput.IsReadOnly &&
                   !window.chatSend.IsEnabled && window.chatMessages.Items.Count == chatCount &&
-                  window.countBadge.Text == "待查询" && !window.roomState.Text.Contains("房间已连接"),
+                  window.countBadge.Text == "待查询" && window.roomState.Text.Contains("重试") && !window.copyAddress.IsEnabled &&
+                  window.status.Text == "离开房间后可以安装更新。",
                   "An unavailable roster pauses chat and preserves the conversation and draft");
             var configuring = NetworkReport.ReadPeers("""[{"hostname":"self","ipv4":"10.126.126.1","cost":"Local"}]""")
-                .CheckLocalAddress(null, _ => false);
+                .CheckLocalAddress(null, _ => HostNetwork.AddressState.Pending);
             window.ApplyPeerReport(configuring, configuring.Details);
             Check(window.roomState.Text.Contains("正在组网") && window.localAddress.Text.Contains("正在配置") &&
                   !window.chatSend.IsEnabled, "A core IP alone does not make the Windows adapter ready");
@@ -216,7 +223,13 @@ internal static class WindowChecks
             Check(window.guideBar.IsVisible && window.togglePage.IsVisible && window.githubButton.IsVisible &&
                   window.updateButton.IsVisible && window.status.ActualWidth >= 80 && scroll.VerticalOffset > 0,
                   "Fixed guide and footer at minimum size");
+            window.SetRoom(Room.Create(GameProfile.All.Single(p => p.Id == "MCLAN")), true);
+            Roster(1);
+            window.gamePort.Text = "25565";
+            Check(window.portBox.IsVisible && Equals(window.copyAddress.ToolTip, "10.126.126.1:25565"),
+                "Minecraft hosts can share the local address plus a port");
             window.SetRoom(null);
+            Check(!window.copyAddress.IsVisible && window.gamePort.Text == "", "Leaving clears the address and port");
             Check(!window.chatAction.IsVisible && window.chatMessages.Items.Count == 0 && window.chatInput.Text.Length == 0,
                 "Leaving a room clears chat history and draft");
             CheckGameMenu();

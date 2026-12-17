@@ -23,13 +23,12 @@ internal sealed class RoomChat : IAsyncDisposable
     private static ReadOnlySpan<byte> Protocol => "GLCHAT\u0001"u8;
     private static readonly UTF8Encoding WireEncoding = new(false, true);
     private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan RosterRetryInterval = TimeSpan.FromSeconds(1);
 
     private sealed record PeerSnapshot(IReadOnlyDictionary<IPAddress, string> Members)
     {
-        private int refreshRequested;
-
+        public bool RefreshPending { get; set; }
         public TaskCompletionSource Updated { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public bool RequestRefresh() => Interlocked.Exchange(ref refreshRequested, 1) == 0;
     }
 
     private sealed record Delivery(byte[] Payload, CancellationToken Deadline)
@@ -46,7 +45,7 @@ internal sealed class RoomChat : IAsyncDisposable
     private readonly IPAddress localAddress;
     private readonly int port;
     private readonly byte[] key;
-    private readonly Action<ChatMessage> received;
+    private readonly Func<ChatMessage, bool> tryAccept;
     private readonly Action? refreshPeers;
     private readonly TcpListener listener;
     private readonly CancellationTokenSource shutdown = new();
@@ -56,20 +55,21 @@ internal sealed class RoomChat : IAsyncDisposable
     private readonly Dictionary<IPAddress, PeerOutbox> outboxes = new();
     private readonly HashSet<Task<int>> sends = [];
     private PeerSnapshot peers = new(new Dictionary<IPAddress, string>());
+    private Task refreshCooldown = Task.CompletedTask;
     private Task? disposal;
 
-    public RoomChat(IPAddress localAddress, string roomSecret, Action<ChatMessage> received, int port = DefaultPort,
+    public RoomChat(IPAddress localAddress, string roomSecret, Func<ChatMessage, bool> tryAccept, int port = DefaultPort,
         Action? refreshPeers = null)
     {
         if (!IsPeerAddress(localAddress)) throw new ArgumentException("聊天需要本机虚拟 IPv4 地址。", nameof(localAddress));
         ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(port, IPEndPoint.MaxPort);
         ArgumentException.ThrowIfNullOrEmpty(roomSecret);
-        ArgumentNullException.ThrowIfNull(received);
+        ArgumentNullException.ThrowIfNull(tryAccept);
 
         this.localAddress = localAddress;
         this.port = port;
-        this.received = received;
+        this.tryAccept = tryAccept;
         this.refreshPeers = refreshPeers;
         key = HMACSHA256.HashData(Encoding.UTF8.GetBytes(roomSecret), "EasyTier Game Lobby chat v1"u8);
         listener = new TcpListener(localAddress, port);
@@ -264,26 +264,36 @@ internal sealed class RoomChat : IAsyncDisposable
         if (text.Length > MaxMessageLength || string.IsNullOrWhiteSpace(text)) return;
         string name = await WaitForPeerAsync(remote.Address, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        received(new ChatMessage(name, text, DateTimeOffset.Now));
+        if (!tryAccept(new ChatMessage(name, text, DateTimeOffset.Now))) return;
         await stream.WriteAsync(Sign(DeliveryProof, transcript, payload), token).ConfigureAwait(false);
     }
 
     private async Task<string> WaitForPeerAsync(IPAddress address, CancellationToken token)
     {
-        // Peer discovery runs independently on each client. Only an authenticated sender
-        // can wait for the next snapshot to confirm its source address.
-        bool requested = false;
+        // An authenticated sender can arrive before its address is listed. Share one
+        // outstanding query and cooldown across workers, independent of the UI timer.
         while (true)
         {
-            var snapshot = Volatile.Read(ref peers);
-            if (snapshot.Members.TryGetValue(address, out string? name)) return name;
-            if (!requested && refreshPeers is not null)
+            Task wait;
+            Action? request = null;
+            lock (lifetime)
             {
                 token.ThrowIfCancellationRequested();
-                requested = true;
-                if (snapshot.RequestRefresh()) refreshPeers();
+                if (peers.Members.TryGetValue(address, out string? name)) return name;
+                wait = peers.Updated.Task;
+                if (refreshPeers is not null && !peers.RefreshPending)
+                {
+                    if (refreshCooldown.IsCompleted)
+                    {
+                        peers.RefreshPending = true;
+                        request = refreshPeers;
+                        refreshCooldown = Task.Delay(RosterRetryInterval, shutdown.Token);
+                    }
+                    else wait = Task.WhenAny(wait, refreshCooldown);
+                }
             }
-            await snapshot.Updated.Task.WaitAsync(token).ConfigureAwait(false);
+            request?.Invoke();
+            await wait.WaitAsync(token).ConfigureAwait(false);
         }
     }
 

@@ -6,6 +6,9 @@ using System.Text.Json;
 
 namespace GameLobby;
 
+internal sealed class NewerUpdateInstalledException(string tag)
+    : InvalidOperationException($"已安装更高版本 {tag}，请重新打开大厅。");
+
 internal sealed class UpdateInstallation
 {
     private sealed record InstalledUpdate(string Directory, UpdatePackage Package, ReleaseVersion Version, DateTime Completed);
@@ -94,10 +97,13 @@ internal sealed class UpdateInstallation
         EnsureRoot(create: true);
         UpdateFiles.DirectoryAt(directory, create: true);
         using var updateLock = UpdateFiles.CreateFile(Path.Combine(directory, "update.lock"), FileMode.OpenOrCreate);
+        cancellationToken.ThrowIfCancellationRequested();
         var installed = ReadReceipt(receipt);
+        // A receipt may outlive its executable. It can prevent a downgrade, but it
+        // must never substitute a different download for the one the user approved.
         if (installed is not null && IsNewer(GetVersion(installed)) &&
-            GetVersion(installed).CompareTo(GetVersion(package)) > 0)
-            package = installed;
+            GetVersion(installed).CompareTo(GetVersion(package)) > 0 && IsInstalled(installed))
+            throw new NewerUpdateInstalledException(installed.Tag);
 
         string executablePath = PackagePath(directory, package);
         string packageDirectory = Path.GetDirectoryName(executablePath)!;
@@ -203,21 +209,45 @@ internal sealed class UpdateInstallation
         catch (JsonException) { return null; }
     }
 
-    private Process LaunchVerified(string installDirectory, UpdatePackage package, CancellationToken cancellationToken = default)
+    private bool IsInstalled(UpdatePackage package)
+    {
+        try
+        {
+            using var file = OpenVerified(directory, package);
+            return true;
+        }
+        // Busy files and ACL failures are not proof that the newer version is gone.
+        catch (Exception error) when (error is DirectoryNotFoundException or FileNotFoundException or InvalidDataException)
+        {
+            return false;
+        }
+    }
+
+    private static FileStream OpenVerified(string installDirectory, UpdatePackage package)
     {
         string path = PackagePath(installDirectory, package);
         string folder = Path.GetDirectoryName(path)!;
         UpdateFiles.DirectoryAt(folder, create: false);
         UpdateFiles.VerifyFile(path);
-        using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (!Matches(file, package) ||
-            !ReleaseVersion.TryParse(FileVersionInfo.GetVersionInfo(path).ProductVersion, out var product) ||
-            product.CompareTo(GetVersion(package)) != 0)
-            throw new InvalidDataException("更新程序的版本或 SHA-256 校验失败。");
+        var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            if (!Matches(file, package) ||
+                !ReleaseVersion.TryParse(FileVersionInfo.GetVersionInfo(path).ProductVersion, out var product) ||
+                product.CompareTo(GetVersion(package)) != 0)
+                throw new InvalidDataException("更新程序的版本或 SHA-256 校验失败。");
+            return file;
+        }
+        catch { file.Dispose(); throw; }
+    }
+
+    private Process LaunchVerified(string installDirectory, UpdatePackage package, CancellationToken cancellationToken = default)
+    {
+        using var file = OpenVerified(installDirectory, package);
         // The .NET host adds the app name and bundle ID to its extraction path.
         string extraction = Path.Combine(root, "runtime");
         UpdateFiles.DirectoryAt(extraction, create: true);
-        return UpdateRestart.Launch(path, extraction, cancellationToken);
+        return UpdateRestart.Launch(file.Name, extraction, cancellationToken);
     }
 
     private static bool IsCached(string path, UpdatePackage package)

@@ -8,9 +8,11 @@ public partial class Lobby
     private sealed record ChatSubmission(ChatMessage Message, int Recipients, Task<int> Delivery);
 
     private RoomChat? roomChat;
+    private ChatInbox? chatInbox;
     private IPAddress? chatAddress;
     private string chatName = "";
     private int chatPeerCount;
+    private bool waitingForPeers;
 
     private void RefreshChatConnection(NetworkReport.PeerState snapshot)
     {
@@ -18,37 +20,22 @@ public partial class Lobby
         var local = snapshot.Nodes.FirstOrDefault(member => member.Local);
         if (local == null || snapshot.AssignedAddress is not { } assignedAddress)
         {
-            CloseChatConnection();
+            DisconnectChatTransport();
             SetChatStatus("正在等待本机虚拟 IP…", false);
             return;
         }
 
-        var peers = new Dictionary<IPAddress, string>();
-        foreach (var member in snapshot.Nodes)
-        {
-            if (member.Local || member.Shared || NetworkReport.ParseAddress(member.Ip) is not { } peer ||
-                peer.Equals(assignedAddress))
-                continue;
-            peers.TryAdd(peer, string.IsNullOrWhiteSpace(member.Name) ? peer.ToString() : member.Name);
-        }
-
         if (!assignedAddress.Equals(chatAddress))
         {
-            CloseChatConnection();
+            DisconnectChatTransport();
             int current = generation;
             string name = string.IsNullOrWhiteSpace(local.Name) ? "本机" : local.Name;
+            chatInbox ??= new ChatInbox(action => _ = Dispatcher.InvokeAsync(action),
+                message => ShowChatMessage(message, false));
             RoomChat? connection = null;
             try
             {
-                connection = new RoomChat(assignedAddress, room.Secret,
-                    message =>
-                    {
-                        _ = Dispatcher.InvokeAsync(() =>
-                        {
-                            if (current == generation && connection != null && ReferenceEquals(roomChat, connection))
-                                ShowChatMessage(message, false);
-                        });
-                    },
+                connection = new RoomChat(assignedAddress, room.Secret, chatInbox.TryAccept,
                     refreshPeers: () =>
                     {
                         _ = Dispatcher.InvokeAsync(() =>
@@ -70,21 +57,25 @@ public partial class Lobby
             chatPeerCount = -1;
         }
 
-        roomChat!.UpdatePeers(peers);
-        if (chatPeerCount == peers.Count) return;
-        chatPeerCount = peers.Count;
-        SetChatStatus(chatPeerCount > 0 ? "可向房间成员发送消息" : "房间里只有你", true);
+        var targets = snapshot.ChatTargets;
+        roomChat!.UpdatePeers(targets);
+        bool waiting = targets.Count == 0 && snapshot.WaitingCount > 0;
+        if (chatPeerCount == targets.Count && waitingForPeers == waiting) return;
+        chatPeerCount = targets.Count;
+        waitingForPeers = waiting;
+        SetChatStatus(waiting ? "正在等待好友获取虚拟 IP…" :
+            chatPeerCount > 0 ? $"可向 {chatPeerCount} 位队友发送消息" : "房间里只有你", !waiting);
     }
 
     private void SuspendChatForStaleRoster()
     {
-        CloseChatConnection();
+        DisconnectChatTransport();
         SetChatStatus("正在重新获取房间成员…", false);
     }
 
     private ChatSubmission? SubmitChat(string text, Action<int, int> reportProgress)
     {
-        if (currentRoom == null) return null;
+        if (currentRoom == null || waitingForPeers) return null;
         var connection = roomChat;
         int recipients = chatPeerCount;
         var message = new ChatMessage(chatName.Length == 0 ? "本机" : chatName, text, DateTimeOffset.Now);
@@ -95,11 +86,19 @@ public partial class Lobby
 
     private void CloseChatConnection()
     {
+        chatInbox?.Close();
+        chatInbox = null;
+        DisconnectChatTransport();
+    }
+
+    private void DisconnectChatTransport()
+    {
         var previous = roomChat;
         roomChat = null;
         chatAddress = null;
         chatName = "";
         chatPeerCount = 0;
+        waitingForPeers = false;
         if (previous != null) _ = DisposeChatConnectionAsync(previous);
     }
 

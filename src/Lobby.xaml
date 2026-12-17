@@ -60,7 +60,8 @@
                         <ui:Glyph Kind="chevron" Width="13" Height="13" Grid.Column="2"/>
                     </Grid>
                 </Button>
-                <TextBlock x:Name="roomState" Text="●  未加入房间" Margin="24,0,0,0" Style="{StaticResource Secondary}" FontWeight="SemiBold"/>
+                <TextBlock x:Name="roomState" Text="●  未加入房间" Margin="16,0,0,0" Style="{StaticResource Secondary}" FontWeight="SemiBold"
+                           AutomationProperties.LiveSetting="Polite" TextTrimming="CharacterEllipsis"/>
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                     <Grid x:Name="chatAction" Margin="0,0,8,0" Visibility="Collapsed">
                         <Button x:Name="chatToggle" AutomationProperties.Name="房间聊天">
@@ -127,6 +128,15 @@
                             <TextBlock Text="创建房间" Margin="7,0,0,0" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
+                    <StackPanel Grid.Column="5" Orientation="Horizontal">
+                        <Grid x:Name="portBox" Visibility="Collapsed" Width="78" Margin="0,0,8,0">
+                            <TextBox x:Name="gamePort" Height="38" AutomationProperties.Name="游戏端口（可选）"
+                                     ToolTip="可填写游戏本次开放的端口，一起复制" IsUndoEnabled="False"/>
+                            <TextBlock x:Name="gamePortHint" Text="端口" Margin="12,0" Style="{StaticResource Secondary}" IsHitTestVisible="False"/>
+                        </Grid>
+                        <Button x:Name="copyAddress" Content="复制本机 IP" Visibility="Collapsed"
+                                ToolTipService.ShowOnDisabled="True" IsEnabled="False"/>
+                    </StackPanel>
                 </Grid>
             </Border>
             <Grid x:Name="roomContent" Grid.Row="2">
@@ -186,9 +196,9 @@
                                            AutomationProperties.LiveSetting="Polite"/>
                             </DockPanel>
                         </Border>
-                        <ScrollViewer x:Name="chatScroll" Grid.Row="1" Style="{StaticResource ChatHistoryScroll}"
+                        <ScrollViewer x:Name="chatScroll" Grid.Row="1" Style="{StaticResource ChatHistoryScroll}" IsTabStop="False"
                                       AutomationProperties.Name="聊天消息">
-                            <ItemsControl x:Name="chatMessages" Margin="14,14,2,2">
+                            <ItemsControl x:Name="chatMessages" Margin="14,14,2,2" KeyboardNavigation.TabNavigation="Once">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
                                         <StackPanel x:Name="messageStack" Margin="0,0,24,12" HorizontalAlignment="Left">
@@ -212,7 +222,8 @@
                                                            Style="{StaticResource Secondary}" FontSize="12"/>
                                             </DockPanel>
                                             <Border x:Name="messageBubble" CornerRadius="8" Padding="9,6" Background="{DynamicResource Field}">
-                                                <TextBox x:Name="messageBody" Text="{Binding Text, Mode=OneWay}"
+                                                <TextBox x:Name="messageBody" Text="{Binding Text, Mode=OneWay}" GotKeyboardFocus="MessageBodyFocused"
+                                                         PreviewKeyDown="NavigateMessages" AutomationProperties.Name="{Binding Header}"
                                                          Style="{StaticResource ChatMessageBody}"/>
                                             </Border>
                                             <TextBlock x:Name="deliveryStatus" Text="{Binding Delivery}" FontSize="12"
@@ -378,7 +389,8 @@
                     </Button>
                 </StackPanel>
                 <ui:Glyph x:Name="statusIcon" Kind="people" Width="16" Height="16" Foreground="{DynamicResource Muted}"/>
-                <TextBlock x:Name="status" Style="{StaticResource Secondary}" TextTrimming="CharacterEllipsis" Margin="10,0"/>
+                <TextBlock x:Name="status" Style="{StaticResource Secondary}" TextTrimming="CharacterEllipsis" Margin="10,0"
+                           AutomationProperties.LiveSetting="Polite" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
             </DockPanel>
         </Border>
     </Grid>

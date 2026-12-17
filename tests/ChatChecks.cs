@@ -6,6 +6,9 @@ using GameLobby;
 
 internal static class ChatChecks
 {
+    private static Func<ChatMessage, bool> Collect(ConcurrentQueue<ChatMessage> messages) =>
+        message => { messages.Enqueue(message); return true; };
+
     public static async Task RunAsync(string roomSecret, string otherRoomSecret)
     {
         var first = IPAddress.Loopback;
@@ -21,8 +24,8 @@ internal static class ChatChecks
         var atSecond = new ConcurrentQueue<ChatMessage>();
         var rosterRefresh = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int port = FreePort(first);
-        await using (var sender = new RoomChat(first, roomSecret, atFirst.Enqueue, port))
-        await using (var receiver = new RoomChat(second, roomSecret, atSecond.Enqueue, port,
+        await using (var sender = new RoomChat(first, roomSecret, Collect(atFirst), port))
+        await using (var receiver = new RoomChat(second, roomSecret, Collect(atSecond), port,
             refreshPeers: () => rosterRefresh.TrySetResult()))
         {
             Check(await sender.SendAsync("房间还没有其他成员") == 0, "Chat without peers reports no delivery");
@@ -47,20 +50,86 @@ internal static class ChatChecks
         }
 
         port = FreePort(first);
-        await using (var sender = new RoomChat(first, roomSecret, atFirst.Enqueue, port))
-        await using (var otherRoom = new RoomChat(second, otherRoomSecret, atSecond.Enqueue, port))
+        await using (var sender = new RoomChat(first, roomSecret, Collect(atFirst), port))
+        await using (var otherRoom = new RoomChat(second, otherRoomSecret, Collect(atSecond), port))
         {
             sender.UpdatePeers(new Dictionary<IPAddress, string> { [second] = "Nova" });
             otherRoom.UpdatePeers(new Dictionary<IPAddress, string> { [first] = "Ming-PC" });
             Check(await sender.SendAsync("这条消息只属于当前房间") == 0 && atSecond.IsEmpty,
                 "A peer with another room secret receives no chat or delivery acknowledgment");
         }
+        await CheckInboxAsync(first, second, roomSecret);
+        await CheckDelayedRosterAsync(first, second, roomSecret);
         await CheckOrderedDeliveryAsync(first, second, roomSecret);
         await CheckQueuedTimeoutAsync(second, first, roomSecret);
         if (!OperatingSystem.IsMacOS())
             await CheckSlowPeerIsolationAsync(first, second, IPAddress.Parse("127.0.0.3"), roomSecret);
         else Console.WriteLine("The three-address slow-peer scenario is skipped on macOS without extra loopback aliases.");
-        Console.WriteLine("Room chat delivery, roster discovery, room isolation, ordered sends and queue deadlines passed.");
+        Console.WriteLine("Chat inbox, delayed roster, room isolation, ordered sends and queue deadlines passed.");
+    }
+
+    private static async Task CheckInboxAsync(IPAddress first, IPAddress second, string roomSecret)
+    {
+        var dispatcher = new ConcurrentQueue<Action>();
+        var shown = new List<string>();
+        var inbox = new ChatInbox(dispatcher.Enqueue, message => shown.Add(message.Text));
+        var roster = new Dictionary<IPAddress, string> { [first] = "Ming-PC" };
+        int port = FreePort(first);
+        await using var sender = new RoomChat(first, roomSecret, _ => true, port);
+        sender.UpdatePeers(new Dictionary<IPAddress, string> { [second] = "Nova" });
+        await using (var receiver = new RoomChat(second, roomSecret, inbox.TryAccept, port))
+        {
+            receiver.UpdatePeers(roster);
+            Check(await sender.SendAsync("刷新前") == 1 && shown.Count == 0,
+                "Acceptance can precede rendering when the UI is busy");
+        }
+        // Simulate a failed roster read replacing the listener before the UI processes the message.
+        await using var replacement = new RoomChat(second, roomSecret, inbox.TryAccept, port);
+        replacement.UpdatePeers(roster);
+        Check(await sender.SendAsync("刷新后") == 1 && dispatcher.Count == 1,
+            "A room keeps a single pending dispatch across listener changes");
+        while (dispatcher.TryDequeue(out var show)) show();
+        Check(shown.SequenceEqual(["刷新前", "刷新后"]), "Both acknowledged messages appear exactly once in order");
+
+        for (int i = 0; i < ChatInbox.Capacity; ++i)
+            Check(inbox.TryAccept(new("Ming-PC", i.ToString(), DateTimeOffset.Now)), "Inbox accepts messages up to its limit");
+        Check(await sender.SendAsync("队列已满") == 0, "A full inbox does not acknowledge a message");
+        inbox.Close();
+        Check(await sender.SendAsync("已退房") == 0, "A late arrival after room close receives no acknowledgment");
+        var next = new ChatInbox(dispatcher.Enqueue, message => shown.Add(message.Text));
+        Check(next.TryAccept(new("Nova", "新房间", DateTimeOffset.Now)), "A new room has its own inbox");
+        while (dispatcher.TryDequeue(out var show)) show();
+        Check(shown.SequenceEqual(["刷新前", "刷新后", "新房间"]), "An old UI callback cannot show messages in a new room");
+    }
+
+    private static async Task CheckDelayedRosterAsync(IPAddress first, IPAddress second, string roomSecret)
+    {
+        // No periodic poll: the minimized window would next refresh after the delivery deadline.
+        int port = FreePort(first);
+        var received = new ConcurrentQueue<ChatMessage>();
+        var requests = new ConcurrentQueue<long>();
+        var members = new Dictionary<IPAddress, string> { [first] = "Ming-PC" };
+        var third = IPAddress.Parse("127.0.0.3");
+        await using var sender = new RoomChat(first, roomSecret, _ => true, port);
+        await using var other = OperatingSystem.IsMacOS() ? null : new RoomChat(third, roomSecret, _ => true, port);
+        if (other != null) members.Add(third, "Atlas");
+        RoomChat? receiver = null;
+        await using var listener = receiver = new RoomChat(second, roomSecret, Collect(received), port, refreshPeers: () =>
+        {
+            requests.Enqueue(Environment.TickCount64);
+            receiver!.UpdatePeers(requests.Count == 1 ? new Dictionary<IPAddress, string>() : members);
+        });
+        var target = new Dictionary<IPAddress, string> { [second] = "Nova" };
+        sender.UpdatePeers(target);
+        other?.UpdatePeers(target);
+        var sends = new List<Task<int>> { sender.SendAsync("新人消息") };
+        if (other != null) sends.Add(other.SendAsync("另一位新人"));
+        int[] counts = await Task.WhenAll(sends).WaitAsync(TimeSpan.FromSeconds(5));
+        long[] timestamps = requests.ToArray();
+        Check(counts.All(count => count == 1) && received.Count == sends.Count,
+            "New members can send before the next regular poll even if the first roster refresh misses them");
+        Check(timestamps.Length == 2 && timestamps[1] - timestamps[0] >= 800,
+            "Unknown members share a rate-limited retry after a stale response");
     }
 
     private static async Task CheckOrderedDeliveryAsync(IPAddress first, IPAddress second, string roomSecret)
@@ -70,7 +139,7 @@ internal static class ChatChecks
         var secondReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var confirmFirst = new ManualResetEventSlim();
         int port = FreePort(first);
-        await using var sender = new RoomChat(first, roomSecret, _ => { }, port);
+        await using var sender = new RoomChat(first, roomSecret, _ => true, port);
         await using var receiver = new RoomChat(second, roomSecret, message =>
         {
             if (message.Text == firstText)
@@ -79,6 +148,7 @@ internal static class ChatChecks
                 confirmFirst.Wait(TimeSpan.FromSeconds(4));
             }
             if (message.Text == secondText) secondReceived.TrySetResult();
+            return true;
         }, port);
         sender.UpdatePeers(new Dictionary<IPAddress, string> { [second] = "Nova" });
         receiver.UpdatePeers(new Dictionary<IPAddress, string> { [first] = "Ming-PC" });
@@ -100,7 +170,7 @@ internal static class ChatChecks
     private static async Task CheckQueuedTimeoutAsync(IPAddress first, IPAddress slow, string roomSecret)
     {
         int port = FreePort(first);
-        await using var sender = new RoomChat(first, roomSecret, _ => { }, port);
+        await using var sender = new RoomChat(first, roomSecret, _ => true, port);
         sender.UpdatePeers(new Dictionary<IPAddress, string> { [slow] = "Waiting-PC" });
         using (var listener = new TcpListener(slow, port))
         {
@@ -114,7 +184,7 @@ internal static class ChatChecks
         }
 
         var messages = new ConcurrentQueue<ChatMessage>();
-        await using var receiver = new RoomChat(slow, roomSecret, messages.Enqueue, port);
+        await using var receiver = new RoomChat(slow, roomSecret, Collect(messages), port);
         receiver.UpdatePeers(new Dictionary<IPAddress, string> { [first] = "Ming-PC" });
         Check(await sender.SendAsync("重新连接") == 1 && messages.Single().Text == "重新连接",
             "A peer can receive the next message immediately after recovering");
@@ -127,11 +197,12 @@ internal static class ChatChecks
         int port = FreePort(first);
         using var slowListener = new TcpListener(slow, port);
         slowListener.Start();
-        await using var sender = new RoomChat(first, roomSecret, _ => { }, port);
+        await using var sender = new RoomChat(first, roomSecret, _ => true, port);
         await using var receiver = new RoomChat(second, roomSecret, message =>
         {
             received.Enqueue(message.Text);
             if (received.Count == 2) arrived.TrySetResult();
+            return true;
         }, port);
         sender.UpdatePeers(new Dictionary<IPAddress, string> { [second] = "Nova", [slow] = "Waiting-PC" });
         receiver.UpdatePeers(new Dictionary<IPAddress, string> { [first] = "Ming-PC" });

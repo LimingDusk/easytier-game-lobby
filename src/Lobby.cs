@@ -19,6 +19,7 @@ public partial class Lobby : Window
     private readonly DispatcherTimer timer = new() { Interval = ForegroundInterval };
     private GameProfile selectedGame = GameProfile.All[0];
     private Room? currentRoom;
+    private System.Net.IPAddress? verifiedAddress;
     private string customBootstrap = "";
     private string lastPeerReport = "";
     private int generation;
@@ -49,6 +50,21 @@ public partial class Lobby : Window
             try { Clipboard.SetText(currentRoom.Invite); status.Text = "邀请码已复制，请发给一起游玩的好友。"; }
             catch (System.Runtime.InteropServices.ExternalException) { status.Text = "剪贴板正忙，可显示邀请码后手动复制。"; }
         };
+        gamePort.TextChanged += (_, _) => UpdateAddressAction();
+        copyAddress.Click += (_, _) =>
+        {
+            if (verifiedAddress is not { } address || currentRoom == null || stopping) return;
+            if (Room.ShareAddress(address, gamePort.Text) is not { } endpoint)
+            {
+                status.Text = "请输入 1 至 65535 的游戏端口，或留空只复制 IP。";
+                gamePort.Focus();
+                gamePort.SelectAll();
+                return;
+            }
+            try { Clipboard.SetText(endpoint); status.Text = $"已复制 {endpoint}"; }
+            catch (System.Runtime.InteropServices.ExternalException) { status.Text = $"剪贴板正忙，请手动复制 {endpoint}"; }
+        };
+        inspect.ToolTip = "立即刷新成员。前台每 4 秒自动刷新，最小化后每 12 秒刷新。";
         joinInvite.PasswordChanged += (_, _) => UpdateInviteHint();
         joinInvite.IsKeyboardFocusWithinChanged += (_, _) => UpdateInviteHint();
         bootstrap.TextChanged += (_, _) => bootstrapHint.Visibility = Visible(bootstrap.Text.Length == 0);
@@ -143,6 +159,11 @@ public partial class Lobby : Window
         else if (currentRoom != null) bootstrap.Text = customBootstrap;
         currentRoom = room;
         bool active = room != null;
+        verifiedAddress = null;
+        gamePort.Clear();
+        portBox.Visibility = Visible(hosting && room?.Game.Id is "MCLAN" or "CUSTOM");
+        copyAddress.Visibility = Visible(active);
+        UpdateAddressAction();
         CloseChatConnection();
         ResetChatUi(active);
         bootstrap.IsEnabled = games.IsEnabled = !active;
@@ -163,7 +184,17 @@ public partial class Lobby : Window
         }
         emptyTitle.Text = active ? "正在查询房间成员" : "等待加入房间";
         statusIcon.Kind = active ? "refresh" : "people";
-        SetConnection(false);
+        SetConnection(active ? "正在组网" : "未加入房间");
+    }
+
+    private void UpdateAddressAction()
+    {
+        bool hasPort = !string.IsNullOrWhiteSpace(gamePort.Text);
+        gamePortHint.Visibility = Visible(!hasPort);
+        copyAddress.Content = hasPort ? "复制地址" : "复制本机 IP";
+        copyAddress.IsEnabled = verifiedAddress != null && !stopping;
+        copyAddress.ToolTip = verifiedAddress == null ? "正在等待本机虚拟 IP"
+            : Room.ShareAddress(verifiedAddress, gamePort.Text) ?? "请输入 1 至 65535 的端口";
     }
 
     private void UpdateInviteHint()
@@ -181,9 +212,10 @@ public partial class Lobby : Window
         AutomationProperties.SetName(eye, label);
     }
 
-    private void SetConnection(bool ready)
+    private void SetConnection(string label, bool ready = false, string? details = null)
     {
-        roomState.Text = ready ? "●  房间已连接" : currentRoom == null ? "●  未加入房间" : "●  正在组网";
+        roomState.Text = "●  " + label;
+        roomState.ToolTip = details ?? label;
         roomState.SetResourceReference(TextBlock.ForegroundProperty, ready ? "Green" : "Muted");
     }
 
@@ -199,7 +231,7 @@ public partial class Lobby : Window
     internal void ShowPeers(NetworkReport.PeerState? snapshot, string report)
     {
         var rows = snapshot?.Nodes ?? [];
-        var players = rows.Where(n => !n.Shared).ToArray();
+        var players = snapshot?.Players ?? [];
         members.ShowNodes(players);
         diagnosticNodes.ShowNodes(rows);
         members.Visibility = Visible(players.Length != 0);
@@ -209,7 +241,10 @@ public partial class Lobby : Window
         peerNotice.Text = rows.Length == 0 ? report : "";
         memberStatus.Text = snapshot?.Summary ?? "暂时无法读取成员，请查看网络诊断。";
         countBadge.Text = snapshot == null ? "待查询" : $"{players.Length} 人";
-        SetConnection(snapshot?.AssignedAddress != null);
+        verifiedAddress = snapshot?.AssignedAddress;
+        UpdateAddressAction();
+        SetConnection(currentRoom == null ? "未加入房间" : snapshot?.RoomLabel ?? "成员查询失败，重试中",
+            snapshot?.HasTeammates == true, snapshot?.Summary);
     }
 
     internal void ShowDiagnostics(string connectors, string broadcast, NetworkReport.BroadcastCounts? counts)
@@ -227,13 +262,23 @@ public partial class Lobby : Window
     private async Task StartRoomAsync(bool hosting)
     {
         if (starting || stopping || tunnel.HasCore || applyingUpdate || closeAfterRoom) return;
+        Room room;
+        try { room = hosting ? Room.Create(selectedGame, bootstrap.Text) : Room.ParseInvite(joinInvite.Password, bootstrap.Text); }
+        catch (FormatException error) { ReportFailure(hosting ? "创建失败" : "加入失败", error); return; }
+        if (room.Game != selectedGame)
+        {
+            if (MessageBox.Show(this, $"这是「{room.Game.Name}」的邀请码。切换游戏并加入房间？",
+                "切换游戏模块", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+                return;
+            selectedGame = room.Game;
+            gameName.Text = selectedGame.Name;
+        }
         using var cancellation = new CancellationTokenSource();
         startCancellation = cancellation;
         host.IsEnabled = join.IsEnabled = bootstrap.IsEnabled = games.IsEnabled = joinInvite.IsEnabled = false;
         try
         {
-            var game = selectedGame;
-            var room = hosting ? Room.Create(game, bootstrap.Text) : Room.Parse(game, joinInvite.Password, bootstrap.Text);
+            var game = room.Game;
             log.Write($"{(hosting ? "创建" : "加入")} {game.Id} 房间标识 {room.Network}；UDP 广播中继 {(game.RelayBroadcast ? "请求开启" : "关闭")}");
             status.Text = "正在准备联机引擎…";
             await Task.Run(() => tunnel.StartAsync(room, hosting, cancellation.Token));
@@ -243,7 +288,7 @@ public partial class Lobby : Window
             generation++;
             SetRoom(room, hosting);
             ShowDiagnostics("正在查询…", "正在查询…", null);
-            status.Text = "组网进程已启动，正在查询节点。";
+            status.Text = hosting ? "房间已创建，可复制邀请码发给好友。" : "已使用邀请码，请保持大厅运行。";
             memberStatus.Text = "正在查找房间成员…";
             timer.Start();
         }
@@ -320,10 +365,12 @@ public partial class Lobby : Window
         try
         {
             var expected = tunnel.HostAddress;
+            var before = tunnel.InitialBindings;
             NetworkReport.PeerState? snapshot = null;
             string report = await Fetch("peer", json =>
             {
-                snapshot = NetworkReport.ReadPeers(json).CheckLocalAddress(expected, HostNetwork.IsAssigned);
+                snapshot = NetworkReport.ReadPeers(json).CheckLocalAddress(expected,
+                    address => HostNetwork.Check(address, before, HostNetwork.Capture()));
                 return snapshot.Details;
             });
             if (current != generation) return;
@@ -356,7 +403,6 @@ public partial class Lobby : Window
         {
             localAddress.Text = "";
             SuspendChatForStaleRoster();
-            status.Text = "成员查询失败，正在重试…";
             return;
         }
         if (localAddress.Text != snapshot.LocalStatus)
@@ -365,7 +411,6 @@ public partial class Lobby : Window
             log.Write(snapshot.LocalStatus);
         }
         RefreshChatConnection(snapshot);
-        status.Text = snapshot.AssignedAddress == null ? snapshot.LocalStatus : $"每 {timer.Interval.TotalSeconds:0} 秒刷新";
     }
 
     private async Task RefreshDiagnostics()
@@ -414,6 +459,8 @@ public partial class Lobby : Window
         timer.Stop();
         inspecting = refreshAfterInspection = readingDiagnostics = false;
         inspect.IsEnabled = leave.IsEnabled = false;
+        verifiedAddress = null;
+        UpdateAddressAction();
         CloseChatConnection();
         SetChatStatus("正在离开房间…", false);
         status.Text = "正在停止联机内核…";
@@ -424,7 +471,7 @@ public partial class Lobby : Window
             // Startup can fail before SetRoom has made the leave button available.
             host.IsEnabled = join.IsEnabled = false;
             leave.Visibility = Visibility.Visible;
-            SetConnection(false);
+            SetConnection("停止失败，请重试");
             SetChatStatus("请重试离开房间", false);
             ReportFailure("无法停止联机内核，请重试", error);
             return;
