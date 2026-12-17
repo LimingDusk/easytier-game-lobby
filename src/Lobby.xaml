@@ -349,14 +349,7 @@
         </Grid>
         <Border Grid.Row="2" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Rule}" Padding="30,0">
             <DockPanel>
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                    <Button x:Name="updateButton" Style="{StaticResource Quiet}" VerticalAlignment="Center"
-                            AutomationProperties.Name="检查更新" ToolTip="检查更新">
-                        <StackPanel Orientation="Horizontal">
-                            <ui:Glyph Kind="refresh" Width="16" Height="16"/>
-                            <TextBlock x:Name="updateLabel" Text="检查更新" Margin="8,0,0,0"/>
-                        </StackPanel>
-                    </Button>
+                <StackPanel x:Name="footerTools" DockPanel.Dock="Right" Orientation="Horizontal">
                     <Button x:Name="githubButton" Style="{StaticResource Quiet}" VerticalAlignment="Center"
                             Margin="0,0,12,0" AutomationProperties.Name="打开 GitHub 仓库" ToolTip="打开 GitHub 仓库">
                         <StackPanel Orientation="Horizontal">
@@ -388,9 +381,43 @@
                         </StackPanel>
                     </Button>
                 </StackPanel>
-                <ui:Glyph x:Name="statusIcon" Kind="people" Width="16" Height="16" Foreground="{DynamicResource Muted}"/>
-                <TextBlock x:Name="status" Style="{StaticResource Secondary}" TextTrimming="CharacterEllipsis" Margin="10,0"
-                           AutomationProperties.LiveSetting="Polite" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                <Button x:Name="updateButton" DockPanel.Dock="Right" Style="{StaticResource Quiet}" VerticalAlignment="Center"
+                        AutomationProperties.Name="检查更新" ToolTip="检查更新">
+                    <StackPanel Orientation="Horizontal">
+                        <ui:Glyph x:Name="updateIcon" Kind="refresh" Width="16" Height="16"/>
+                        <Path x:Name="pauseIcon" Visibility="Collapsed" Width="16" Height="16" Data="M5,3 V13 M11,3 V13"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="2"/>
+                        <TextBlock x:Name="updateLabel" Text="检查更新" Margin="8,0,0,0"/>
+                    </StackPanel>
+                </Button>
+                <Grid>
+                    <DockPanel x:Name="footerStatus">
+                        <ui:Glyph x:Name="statusIcon" Kind="people" Width="16" Height="16" Foreground="{DynamicResource Muted}"/>
+                        <TextBlock x:Name="status" Style="{StaticResource Secondary}" TextTrimming="CharacterEllipsis" Margin="10,0"
+                                   AutomationProperties.LiveSetting="Polite" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                    </DockPanel>
+                    <StackPanel x:Name="transferPanel" Visibility="Collapsed" VerticalAlignment="Center" Margin="0,0,14,0">
+                        <DockPanel>
+                            <TextBlock x:Name="updateStage" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="updateSpeed" DockPanel.Dock="Right" Foreground="{DynamicResource Accent}"
+                                       FontWeight="SemiBold" VerticalAlignment="Center" Margin="14,0,0,0"/>
+                            <TextBlock x:Name="updateTraffic" DockPanel.Dock="Right" Style="{StaticResource Secondary}"/>
+                            <TextBlock x:Name="updateRoute" Margin="12,0" Style="{StaticResource Secondary}" TextTrimming="CharacterEllipsis"
+                                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                        </DockPanel>
+                        <ProgressBar x:Name="updateBar" Height="5" Margin="0,6,0,0" Maximum="100"
+                                     AutomationProperties.Name="更新文件准备进度">
+                            <ProgressBar.Template>
+                                <ControlTemplate TargetType="ProgressBar">
+                                    <Grid x:Name="PART_Track">
+                                        <Border Background="{DynamicResource Edge}" CornerRadius="2.5"/>
+                                        <Border x:Name="PART_Indicator" HorizontalAlignment="Left" Background="{DynamicResource Accent}" CornerRadius="2.5"/>
+                                    </Grid>
+                                </ControlTemplate>
+                            </ProgressBar.Template>
+                        </ProgressBar>
+                    </StackPanel>
+                </Grid>
             </DockPanel>
         </Border>
     </Grid>

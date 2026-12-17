@@ -233,6 +233,24 @@ internal static class WindowChecks
             Check(!window.chatAction.IsVisible && window.chatMessages.Items.Count == 0 && window.chatInput.Text.Length == 0,
                 "Leaving a room clears chat history and draft");
             CheckGameMenu();
+            window.SetUpdatePanel(true);
+            window.ShowUpdateProgress(new(UpdatePhase.Downloading, 67, DownloadBytes: 2233466,
+                ReceivedBytes: 1536000, TotalBytes: 2233466, BytesPerSecond: 523 * 1024, Route: "GitHub"));
+            Capture("07-update-minimum-dark");
+            Check(window.updateLabel.Text == "暂停更新" && window.updateButton.IsVisible && !window.footerTools.IsVisible &&
+                  window.updateStage.Text == "增量更新 67%" && window.updateBar.Value == 67 &&
+                  window.updateRoute.ActualWidth >= 50 && window.updateSpeed.Text == "523 KiB/s" &&
+                  window.updateTraffic.Text.Contains("MiB") && window.updateBar.ActualWidth > 400,
+                  "Minimum size shows the transfer and pause button together");
+            window.ShowUpdateProgress(new(UpdatePhase.Retrying, 67, Retry: 1, TotalBytes: 2233466));
+            Check(window.updateSpeed.Text == "" && window.updateStage.Text.Contains("重试"), "Retry clears stale speed");
+            window.ShowUpdateProgress(new(UpdatePhase.Verifying, 100));
+            Check(window.updateTraffic.Text == "" && window.updateRoute.Text == "" && window.updateBar.Value == 100,
+                "Verification clears network details");
+            window.SetUpdatePanel(false);
+            Layout();
+            Check(window.footerStatus.IsVisible && window.footerTools.IsVisible && !window.transferPanel.IsVisible,
+                "Restoring the normal footer after an update");
             window.Close();
             var reopened = new Lobby();
             Check(reopened.darkMode.IsChecked == true, "Saved appearance");

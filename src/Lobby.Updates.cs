@@ -80,7 +80,7 @@ public partial class Lobby
     {
         if (applyingUpdate)
         {
-            updateCancellation?.Cancel();
+            StopUpdate("正在暂停更新…");
             return;
         }
         if (offeredUpdate is not { } package || updateInstallation is null || updateSource is null)
@@ -102,20 +102,11 @@ public partial class Lobby
         host.IsEnabled = join.IsEnabled = false;
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(updateLifetime.Token);
         updateCancellation = cancellation;
-        UpdateButton("暂停更新", "暂停并保留更新进度", enabled: true);
-        status.Text = "正在准备更新…";
+        SetUpdatePanel(true);
         var progress = new Progress<UpdateProgress>(update =>
         {
             if (!ReferenceEquals(updateCancellation, cancellation) || cancellation.IsCancellationRequested) return;
-            status.Text = update.Phase switch
-            {
-                UpdatePhase.Retrying => $"下载中断，正在重试 {update.Retry}/{GitHubUpdates.DownloadRetries}（{update.Percent}%）…",
-                UpdatePhase.Verifying => "正在校验完整更新包…",
-                UpdatePhase.Starting => "正在打开新版联机大厅…",
-                _ when update.DownloadBytes == 0 => $"正在复用本机数据 {update.Percent}%",
-                _ when update.DownloadBytes is long bytes => $"正在增量更新 {update.Percent}%（需下载 {UpdateSize(bytes)}）",
-                _ => $"正在下载更新 {update.Percent}%"
-            };
+            ShowUpdateProgress(update);
         });
         bool restarted = false;
         string nextAction = "安装更新";
@@ -143,6 +134,7 @@ public partial class Lobby
             applyingUpdate = false;
             updateCancellation = null;
             host.IsEnabled = join.IsEnabled = true;
+            SetUpdatePanel(false);
             ShowUpdateOffer($"当前版本 {SessionLog.Version}", nextAction);
         }
         if (restarted || closeAfterUpdate) Close();
@@ -152,14 +144,56 @@ public partial class Lobby
     {
         if (!applyingUpdate) return false;
         closeAfterUpdate = true;
-        updateCancellation?.Cancel();
-        status.Text = "正在结束更新…";
+        StopUpdate("正在结束更新…");
         return true;
     }
 
-    private static string UpdateSize(long bytes) => bytes < 1024 * 1024
-        ? $"{bytes / 1024d:0.#} KiB"
-        : $"{bytes / (1024d * 1024):0.#} MiB";
+    private void StopUpdate(string message)
+    {
+        updateCancellation?.Cancel();
+        updateButton.IsEnabled = false;
+        updateStage.Text = message;
+        updateSpeed.Text = "";
+    }
+
+    internal void SetUpdatePanel(bool active)
+    {
+        footerStatus.Visibility = footerTools.Visibility = updateIcon.Visibility =
+            active ? Visibility.Collapsed : Visibility.Visible;
+        transferPanel.Visibility = pauseIcon.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+        if (!active) return;
+        UpdateButton("暂停更新", "暂停并保留更新进度", enabled: true);
+        updateStage.Text = "正在准备更新…";
+        updateRoute.Text = updateSpeed.Text = updateTraffic.Text = "";
+        updateBar.Value = 0;
+    }
+
+    internal void ShowUpdateProgress(UpdateProgress update)
+    {
+        updateStage.Text = update.Phase switch
+        {
+            UpdatePhase.Retrying => $"重试 {update.Retry}/{GitHubUpdates.DownloadRetries} · {update.Percent}%",
+            UpdatePhase.Verifying => "正在校验完整更新包…",
+            UpdatePhase.Starting => "正在打开新版联机大厅…",
+            _ when update.DownloadBytes == 0 => $"复用本机数据 {update.Percent}%",
+            _ when update.DownloadBytes != null => $"增量更新 {update.Percent}%",
+            _ => $"下载更新 {update.Percent}%"
+        };
+        bool transferring = update.TotalBytes > 0 && update.Phase is UpdatePhase.Downloading or UpdatePhase.Retrying;
+        updateBar.Value = update.Phase == UpdatePhase.Starting ? 100 : update.Percent;
+        updateRoute.Text = transferring ? update.Route ?? "" : "";
+        updateTraffic.Text = transferring && update.TotalBytes is long bytes
+            ? $"已收 {UpdateSize(update.ReceivedBytes)} · 预计 {UpdateSize(bytes)}" : "";
+        updateSpeed.Text = transferring && update.Phase == UpdatePhase.Downloading
+            ? $"{UpdateSize(update.BytesPerSecond)}/s" : "";
+    }
+
+    private static string UpdateSize(long bytes) => bytes switch
+    {
+        < 1024 => $"{bytes} B",
+        < 1024 * 1024 => $"{bytes / 1024d:0.#} KiB",
+        _ => $"{bytes / (1024d * 1024):0.##} MiB"
+    };
 
     private void ShowUpdateOffer(string hint, string nextAction = "安装更新")
     {

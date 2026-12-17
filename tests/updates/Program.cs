@@ -91,6 +91,27 @@ using var destination = new MemoryStream();
 await downloader.DownloadAsync(target, destination, null, CancellationToken.None);
 Check(followed == 2 && destination.ToArray().SequenceEqual(payload), "Verified download through release CDN");
 
+foreach (bool interrupted in new[] { true, false })
+{
+    var attempts = new List<string>();
+    using var routes = new GitHubUpdates(new Reply(request =>
+    {
+        string host = request.RequestUri!.Host;
+        attempts.Add(host);
+        if (host == "mirror.example") return interrupted ? Interrupted() : Full([0, 0, 0, 0]);
+        Check(host == "github.com" && request.Headers.Range?.ToString() == (interrupted ? "bytes=2-" : null),
+            "Resume a truncated mirror response but discard a bad digest");
+        return interrupted ? Part(2, 3) : Full(payload);
+    }), mirrors: [new Uri("https://mirror.example/releases/")]);
+    using var output = new MemoryStream();
+    var stages = new List<UpdateProgress>();
+    await routes.DownloadAsync(target, output, new InlineProgress(stages.Add), default);
+    Check(attempts.SequenceEqual(["mirror.example", "github.com"]) && output.ToArray().SequenceEqual(payload) &&
+          stages[0].Route == "mirror.example" &&
+          stages[^1] is { Route: "GitHub", Phase: UpdatePhase.Verifying, ReceivedBytes: 4 },
+          "Mirror failures return to the official origin and verify the final file");
+}
+
 int origins = 0, transfers = 0;
 using var reconnect = new GitHubUpdates(new Reply(request =>
 {
@@ -109,7 +130,8 @@ using var resumed = new MemoryStream();
 var reports = new List<UpdateProgress>();
 await reconnect.DownloadAsync(target, resumed, new InlineProgress(reports.Add), CancellationToken.None);
 Check(origins == 2 && transfers == 2 && resumed.ToArray().SequenceEqual(payload) &&
-      reports.Contains(new(UpdatePhase.Retrying, 50, 1)), "An interrupted transfer retains progress and fetches a fresh redirect");
+      reports.Any(p => p is { Phase: UpdatePhase.Retrying, Percent: 50, Retry: 1, ReceivedBytes: 2 }),
+      "An interrupted transfer retains progress and fetches a fresh redirect");
 
 using var paused = new CancellationTokenSource();
 using var shortDownload = new GitHubUpdates(new Reply(_ => Interrupted()));
@@ -227,6 +249,9 @@ catch (OperationCanceledException) { }
 
 Console.WriteLine("Update version, channel, redirects, interrupted downloads, saved progress, idle timeouts and SHA-256 checks passed.");
 await IncrementalUpdateChecks.RunAsync();
+await ParallelChecks.RunAsync();
+await TransportChecks.RunAsync();
+TransferChecks.Run();
 
 sealed class InlineProgress(Action<UpdateProgress> report) : IProgress<UpdateProgress>
 {

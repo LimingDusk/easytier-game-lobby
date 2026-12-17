@@ -7,7 +7,10 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Updates/ReleaseVersion.cs"/>
+    <Compile Include="../../src/Updates/UpdatePackage.cs"/>
     <Compile Include="../../src/Updates/GitHubUpdates.cs"/>
+    <Compile Include="../../src/Updates/UpdateTransport.cs"/>
+    <Compile Include="../../src/Updates/UpdateTransfer.cs"/>
     <Compile Include="../../src/Updates/UpdateBlockManifest.cs"/>
   </ItemGroup>
 </Project>
