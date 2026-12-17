@@ -28,6 +28,7 @@ public partial class Lobby
             "Dark" => Appearance.Dark, "Light" => Appearance.Light, _ => Appearance.System
         };
         ApplyAppearance();
+        appearance.Click += (_, _) => SelectMode(dark ? Appearance.Light : Appearance.Dark);
         systemMode.Checked += (_, _) => SelectMode(Appearance.System);
         lightMode.Checked += (_, _) => SelectMode(Appearance.Light);
         darkMode.Checked += (_, _) => SelectMode(Appearance.Dark);
@@ -119,5 +120,10 @@ public partial class Lobby
             dark = next;
         }
         (mode switch { Appearance.Dark => darkMode, Appearance.Light => lightMode, _ => systemMode }).IsChecked = true;
+        themeIcon.Kind = dark ? "sun" : "moon";
+        string label = dark ? "切换浅色外观" : "切换深色外观";
+        appearance.ToolTip = label;
+        System.Windows.Automation.AutomationProperties.SetName(appearance, label);
+        UpdateCover();
     }
 }

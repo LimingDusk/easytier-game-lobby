@@ -37,6 +37,7 @@ foreach (string id in new[] { "MCLAN", "CUSTOM" })
     }
 }
 Console.WriteLine("Room checks passed.");
+LobbyChecks.Run();
 
 const string archiveDigest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 using (var payload = new MemoryStream("abc"u8.ToArray()))

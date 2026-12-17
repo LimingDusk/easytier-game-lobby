@@ -21,4 +21,8 @@
   <symbol id="maximize" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M5 5h14v14H5Z"/></symbol>
   <symbol id="restore" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M8 5V3h13v13h-2M3 8h13v13H3Z"/></symbol>
   <symbol id="close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M5 5l14 14M19 5L5 19"/></symbol>
+  <symbol id="chat" viewBox="0 0 24 24"><path d="M22 11.5C22 17 17 21 11 21L7 20.3 2 22 3.5 16.8C2.4 15.4 2 13.5 2 11.5 2 6 6 2.7 12 2.7 18 2.7 22 6.5 22 11.5Z"/></symbol>
+  <symbol id="share" viewBox="0 0 24 24"><path d="M8 9H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-9a2 2 0 0 0-2-2h-2M12 15V2M7.8 6.2 12 2l4.2 4.2"/></symbol>
+  <symbol id="send" viewBox="0 0 24 24"><path d="M12 20V4M5 11L12 4 19 11"/></symbol>
+  <symbol id="more" viewBox="0 0 24 24"><path d="M4 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0M18 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0"/></symbol>
 </svg>

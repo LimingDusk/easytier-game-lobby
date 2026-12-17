@@ -21,8 +21,11 @@ public partial class Lobby
     {
         updateInstallation = installation;
         updateSource = installation is null ? null : source ?? new();
-        updateButton.IsEnabled = installation is not null;
-        updateButton.Click += async (_, _) => await UpdateClickedAsync();
+        updateButton.Click += (_, _) => SwitchUpdates(true);
+        updatesPage.actionButton.Click += async (_, _) => await UpdateClickedAsync();
+        updateLabel.Text = "软件更新";
+        updateButton.ToolTip = $"软件更新 · 当前版本 {SessionLog.Version}";
+        AutomationProperties.SetName(updateButton, updateLabel.Text);
         githubButton.Click += (_, _) =>
         {
             try
@@ -35,6 +38,7 @@ public partial class Lobby
             }
         };
         if (installation is not null) Loaded += CheckOnLoad;
+        else updatesPage.ShowOffer(null, "无法自动更新", "当前运行环境不支持自动更新。", enabled: false);
         Closed += (_, _) =>
         {
             updateLifetime.Cancel();
@@ -54,8 +58,8 @@ public partial class Lobby
         if (checkingUpdate || updateInstallation is null || updateSource is null) return;
         var token = updateLifetime.Token;
         checkingUpdate = true;
-        UpdateButton("检查中…", "正在检查 GitHub 发行版", enabled: false);
-        string hint = $"当前版本 {SessionLog.Version}";
+        updatesPage.ShowOffer(null, "检查中…", "正在检查 GitHub 发行版…", enabled: false);
+        string? failure = null;
         try
         {
             offeredUpdate = await updateSource.CheckAsync(updateInstallation.Current, token);
@@ -65,14 +69,14 @@ public partial class Lobby
         catch (Exception error) when (UpdateFailure(error))
         {
             if (token.IsCancellationRequested) return;
-            hint = "检查更新失败，点击重试";
-            if (manual) status.Text = "暂时无法检查更新，请稍后重试。";
+            failure = "暂时无法检查更新，请稍后重试。";
+            if (manual) status.Text = failure;
             LogUpdateFailure("检查更新", error);
         }
         finally
         {
             checkingUpdate = false;
-            if (!token.IsCancellationRequested) ShowUpdateOffer(hint);
+            if (!token.IsCancellationRequested) ShowUpdateOffer(notice: failure, error: failure != null);
         }
     }
 
@@ -110,6 +114,8 @@ public partial class Lobby
         });
         bool restarted = false;
         string nextAction = "安装更新";
+        string? notice = null;
+        bool failed = false;
         try
         {
             await Task.Run(() => updateInstallation.ApplyAsync(updateSource, package, progress, cancellation.Token));
@@ -118,7 +124,7 @@ public partial class Lobby
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
             nextAction = "继续更新";
-            status.Text = "更新已暂停，再次点击可继续。";
+            status.Text = notice = "更新已暂停，再次点击可继续。";
         }
         catch (Exception error) when (UpdateFailure(error))
         {
@@ -126,7 +132,8 @@ public partial class Lobby
             if (error is NewerUpdateInstalledException or
                 HttpRequestException { StatusCode: HttpStatusCode.NotFound or HttpStatusCode.Gone })
                 offeredUpdate = null;
-            status.Text = UpdateFailureMessage(error);
+            failed = true;
+            status.Text = notice = UpdateFailureMessage(error);
             LogUpdateFailure("安装更新", error);
         }
         finally
@@ -134,8 +141,7 @@ public partial class Lobby
             applyingUpdate = false;
             updateCancellation = null;
             host.IsEnabled = join.IsEnabled = true;
-            SetUpdatePanel(false);
-            ShowUpdateOffer($"当前版本 {SessionLog.Version}", nextAction);
+            SetUpdatePanel(false, nextAction, notice, failed);
         }
         if (restarted || closeAfterUpdate) Close();
     }
@@ -151,70 +157,40 @@ public partial class Lobby
     private void StopUpdate(string message)
     {
         updateCancellation?.Cancel();
-        updateButton.IsEnabled = false;
-        updateStage.Text = message;
-        updateSpeed.Text = "";
+        updatesPage.StopTransfer(message);
     }
 
-    internal void SetUpdatePanel(bool active)
+    internal void SetUpdatePanel(bool active, string nextAction = "安装更新", string? notice = null, bool error = false)
     {
-        footerStatus.Visibility = footerTools.Visibility = updateIcon.Visibility =
-            active ? Visibility.Collapsed : Visibility.Visible;
-        transferPanel.Visibility = pauseIcon.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
-        if (!active) return;
-        UpdateButton("暂停更新", "暂停并保留更新进度", enabled: true);
-        updateStage.Text = "正在准备更新…";
-        updateRoute.Text = updateSpeed.Text = updateTraffic.Text = "";
-        updateBar.Value = 0;
-    }
-
-    internal void ShowUpdateProgress(UpdateProgress update)
-    {
-        updateStage.Text = update.Phase switch
+        if (active)
         {
-            UpdatePhase.Retrying => $"重试 {update.Retry}/{GitHubUpdates.DownloadRetries} · {update.Percent}%",
-            UpdatePhase.Verifying => "正在校验完整更新包…",
-            UpdatePhase.Starting => "正在打开新版联机大厅…",
-            _ when update.DownloadBytes == 0 => $"复用本机数据 {update.Percent}%",
-            _ when update.DownloadBytes != null => $"增量更新 {update.Percent}%",
-            _ => $"下载更新 {update.Percent}%"
-        };
-        bool transferring = update.TotalBytes > 0 && update.Phase is UpdatePhase.Downloading or UpdatePhase.Retrying;
-        updateBar.Value = update.Phase == UpdatePhase.Starting ? 100 : update.Percent;
-        updateRoute.Text = transferring ? update.Route ?? "" : "";
-        updateTraffic.Text = transferring && update.TotalBytes is long bytes
-            ? $"已收 {UpdateSize(update.ReceivedBytes)} · 预计 {UpdateSize(bytes)}" : "";
-        updateSpeed.Text = transferring && update.Phase == UpdatePhase.Downloading
-            ? $"{UpdateSize(update.BytesPerSecond)}/s" : "";
+            SwitchUpdates(true);
+            updatesPage.StartTransfer();
+        }
+        else ShowUpdateOffer(nextAction, notice, error);
+        togglePage.IsEnabled = !active;
+        backButton.IsEnabled = more.IsEnabled = !active;
+        footerTools.Visibility = Visible(!active);
     }
 
-    private static string UpdateSize(long bytes) => bytes switch
-    {
-        < 1024 => $"{bytes} B",
-        < 1024 * 1024 => $"{bytes / 1024d:0.#} KiB",
-        _ => $"{bytes / (1024d * 1024):0.##} MiB"
-    };
+    internal void ShowUpdateProgress(UpdateProgress update) => updatesPage.ShowProgress(update);
 
-    private void ShowUpdateOffer(string hint, string nextAction = "安装更新")
+    private void ShowUpdateOffer(string nextAction = "安装更新", string? notice = null, bool error = false)
     {
         if (offeredUpdate is { } package)
         {
             updateButton.SetResourceReference(ForegroundProperty, "Accent");
-            UpdateButton(nextAction, $"新版本 {package.Tag}", enabled: true);
+            updateLabel.Text = "发现更新";
+            updateButton.ToolTip = $"新版本 {package.Tag}";
         }
         else
         {
             updateButton.ClearValue(ForegroundProperty);
-            UpdateButton("检查更新", hint, enabled: true);
+            updateLabel.Text = "软件更新";
+            updateButton.ToolTip = notice ?? $"当前版本 {SessionLog.Version}";
         }
-    }
-
-    private void UpdateButton(string label, string hint, bool enabled)
-    {
-        updateLabel.Text = label;
-        updateButton.ToolTip = hint;
-        updateButton.IsEnabled = enabled;
-        AutomationProperties.SetName(updateButton, label);
+        AutomationProperties.SetName(updateButton, updateLabel.Text);
+        updatesPage.ShowOffer(offeredUpdate, offeredUpdate == null ? "检查更新" : nextAction, notice, error: error);
     }
 
     private static bool UpdateFailure(Exception error) => error is HttpRequestException or IOException or

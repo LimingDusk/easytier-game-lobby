@@ -38,38 +38,17 @@ public partial class Lobby : Window
         InitializeChat();
         InitializeAppearance();
         InitializeUpdates(installation, source);
-        gameName.Text = selectedGame.Name;
+        InitializePanels();
         games.Click += (_, _) => OpenGames();
         host.Click += (_, _) => _ = RunActionAsync(() => StartRoomAsync(true), "创建房间失败");
         join.Click += (_, _) => _ = RunActionAsync(() => StartRoomAsync(false), "加入房间失败");
-        leave.Click += (_, _) => _ = EndRoomAsync("已离开房间");
-        eye.Click += (_, _) => { revealed = !revealed; ShowInvite(); };
-        copy.Click += (_, _) =>
-        {
-            if (currentRoom == null) return;
-            try { Clipboard.SetText(currentRoom.Invite); status.Text = "邀请码已复制，请发给一起游玩的好友。"; }
-            catch (System.Runtime.InteropServices.ExternalException) { status.Text = "剪贴板正忙，可显示邀请码后手动复制。"; }
-        };
-        gamePort.TextChanged += (_, _) => UpdateAddressAction();
-        copyAddress.Click += (_, _) =>
-        {
-            if (verifiedAddress is not { } address || currentRoom == null || stopping) return;
-            if (Room.ShareAddress(address, gamePort.Text) is not { } endpoint)
-            {
-                status.Text = "请输入 1 至 65535 的游戏端口，或留空只复制 IP。";
-                gamePort.Focus();
-                gamePort.SelectAll();
-                return;
-            }
-            try { Clipboard.SetText(endpoint); status.Text = $"已复制 {endpoint}"; }
-            catch (System.Runtime.InteropServices.ExternalException) { status.Text = $"剪贴板正忙，请手动复制 {endpoint}"; }
-        };
+        gamePort.TextChanged += (_, _) => { ClearFeedback(); UpdateAddressAction(); };
         inspect.ToolTip = "立即刷新成员。前台每 4 秒自动刷新，最小化后每 12 秒刷新。";
         joinInvite.PasswordChanged += (_, _) => UpdateInviteHint();
         joinInvite.IsKeyboardFocusWithinChanged += (_, _) => UpdateInviteHint();
-        bootstrap.TextChanged += (_, _) => bootstrapHint.Visibility = Visible(bootstrap.Text.Length == 0);
+        bootstrap.TextChanged += (_, _) => UpdateNodeLabel();
         inspect.Click += (_, _) => _ = RunActionAsync(RefreshPeers, "刷新失败");
-        togglePage.Click += (_, _) => _ = RunActionAsync(TogglePageAsync, "切换页面失败");
+
         minimize.Click += (_, _) => SystemCommands.MinimizeWindow(this);
         maximize.Click += (_, _) =>
         {
@@ -89,7 +68,7 @@ public partial class Lobby : Window
                 _ = RunActionAsync(RefreshRoom, "刷新失败");
             }
         };
-        export.Click += (_, _) => ExportLog();
+        export.Click += (_, _) => { CloseSheet(); ExportLog(); };
         timer.Tick += (_, _) => _ = RunActionAsync(RefreshRoom, "刷新失败");
         Closing += OnClosing;
         Closed += (_, _) =>
@@ -135,66 +114,42 @@ public partial class Lobby : Window
         {
             var item = new MenuItem { Header = game.Name, IsChecked = selectedGame == game };
             if (item.IsChecked) AutomationProperties.SetItemStatus(item, "当前游戏模块");
-            item.Click += (_, _) => { selectedGame = game; gameName.Text = game.Name; };
+            item.Click += (_, _) => SelectGame(game);
             menu.Items.Add(item);
         }
         menu.IsOpen = true;
         return menu;
     }
 
-    internal void SwitchPage(bool diagnostic)
-    {
-        mainPage.Visibility = Visible(!diagnostic);
-        diagnosticsPage.Visibility = Visible(diagnostic);
-        pageIcon.Kind = diagnostic ? "back" : "pulse";
-        pageLabel.Text = diagnostic ? "返回大厅" : "网络诊断";
-        AutomationProperties.SetName(togglePage, pageLabel.Text);
-        RefreshChatVisibility();
-    }
-
     internal void SetRoom(Room? room, bool hosting = false)
     {
+        CloseSheet();
         if (room != null && currentRoom == null) customBootstrap = bootstrap.Text;
         if (room != null) bootstrap.Text = room.Bootstrap;
         else if (currentRoom != null) bootstrap.Text = customBootstrap;
         currentRoom = room;
+        isHost = room != null && hosting;
         bool active = room != null;
         verifiedAddress = null;
+        SelectGame(room?.Game ?? selectedGame);
         gamePort.Clear();
-        portBox.Visibility = Visible(hosting && room?.Game.Id is "MCLAN" or "CUSTOM");
-        copyAddress.Visibility = Visible(active);
-        UpdateAddressAction();
+        directMethod.IsChecked = true;
         CloseChatConnection();
         ResetChatUi(active);
         bootstrap.IsEnabled = games.IsEnabled = !active;
-        host.Visibility = join.Visibility = Visible(!active);
-        leave.Visibility = copy.Visibility = eye.Visibility = inspect.Visibility = guideBar.Visibility = Visible(active);
-        inspect.IsEnabled = active && !inspecting;
-        invite.Visibility = Visible(active);
-        joinInvite.Visibility = Visible(!active);
+        home.Visibility = host.Visibility = games.Visibility = Visible(!active);
+        leave.Visibility = gameAction.Visibility = inspect.Visibility = Visible(active);
+        inviteFriends.Visibility = Visible(isHost);
+        inspect.IsEnabled = refreshNetwork.IsEnabled = active && !inspecting;
+        togglePage.Visibility = Visible(!active && mainPage.Visibility == Visibility.Visible);
         if (active) joinInvite.Clear();
         revealed = false;
         ShowInvite();
-        if (room != null)
-        {
-            guideTitle.Text = hosting ? "房主开房步骤" : "加入游戏步骤";
-            string instructions = hosting ? room.Game.HostGuide : room.Game.GuestGuide;
-            guide.Text = (hosting ? room.Game.HostSteps : room.Game.GuestSteps) ?? instructions;
-            guide.ToolTip = instructions;
-        }
-        emptyTitle.Text = active ? "正在查询房间成员" : "等待加入房间";
+        UpdateNodeLabel();
+        UpdateGuide();
+        emptyTitle.Text = "正在查询房间成员";
         statusIcon.Kind = active ? "refresh" : "people";
-        SetConnection(active ? "正在组网" : "未加入房间");
-    }
-
-    private void UpdateAddressAction()
-    {
-        bool hasPort = !string.IsNullOrWhiteSpace(gamePort.Text);
-        gamePortHint.Visibility = Visible(!hasPort);
-        copyAddress.Content = hasPort ? "复制地址" : "复制本机 IP";
-        copyAddress.IsEnabled = verifiedAddress != null && !stopping;
-        copyAddress.ToolTip = verifiedAddress == null ? "正在等待本机虚拟 IP"
-            : Room.ShareAddress(verifiedAddress, gamePort.Text) ?? "请输入 1 至 65535 的端口";
+        SetConnection(active ? "正在组网" : "当前游戏");
     }
 
     private void UpdateInviteHint()
@@ -214,16 +169,16 @@ public partial class Lobby : Window
 
     private void SetConnection(string label, bool ready = false, string? details = null)
     {
-        roomState.Text = "●  " + label;
+        roomState.Text = label;
         roomState.ToolTip = details ?? label;
-        roomState.SetResourceReference(TextBlock.ForegroundProperty, ready ? "Green" : "Muted");
+        stateLight.Visibility = Visible(currentRoom != null);
+        stateLight.Fill = ready ? System.Windows.Media.Brushes.LightGreen : System.Windows.Media.Brushes.Gold;
     }
 
     private void ResetMembers()
     {
         ShowPeers(null, "尚未加入房间");
         ShowDiagnostics("尚未加入房间", "尚未加入房间", null);
-        memberStatus.Text = "创建房间邀请好友，或使用好友的邀请码加入。";
         countBadge.Text = "0 人";
         localAddress.Text = "";
     }
@@ -232,18 +187,25 @@ public partial class Lobby : Window
     {
         var rows = snapshot?.Nodes ?? [];
         var players = snapshot?.Players ?? [];
-        members.ShowNodes(players);
-        diagnosticNodes.ShowNodes(rows);
+        members.ShowPeers(snapshot);
+        diagnosticNodes.ShowPeers(snapshot);
+        networkMap.ShowPeers(snapshot);
+        peerDetails.ShowPeers(snapshot);
+        ShowNetworkSummary(snapshot);
         members.Visibility = Visible(players.Length != 0);
         emptyState.Visibility = Visible(players.Length == 0);
         diagnosticNodes.Visibility = Visible(rows.Length != 0);
         peerNotice.Visibility = Visible(rows.Length == 0);
         peerNotice.Text = rows.Length == 0 ? report : "";
         memberStatus.Text = snapshot?.Summary ?? "暂时无法读取成员，请查看网络诊断。";
+        emptyTitle.Text = snapshot == null ? "正在重新查询成员" : "正在等待本机节点";
+        rosterNotice.Visibility = Visible(players.Length > 0 && snapshot?.HasTeammates != true);
+        rosterNotice.Text = snapshot?.Summary ?? "";
         countBadge.Text = snapshot == null ? "待查询" : $"{players.Length} 人";
+        if (!Equals(verifiedAddress, snapshot?.AssignedAddress) && !invitePanel.IsVisible) ClearFeedback();
         verifiedAddress = snapshot?.AssignedAddress;
         UpdateAddressAction();
-        SetConnection(currentRoom == null ? "未加入房间" : snapshot?.RoomLabel ?? "成员查询失败，重试中",
+        SetConnection(currentRoom == null ? "当前游戏" : snapshot?.RoomLabel ?? "成员查询失败，重试中",
             snapshot?.HasTeammates == true, snapshot?.Summary);
     }
 
@@ -262,6 +224,7 @@ public partial class Lobby : Window
     private async Task StartRoomAsync(bool hosting)
     {
         if (starting || stopping || tunnel.HasCore || applyingUpdate || closeAfterRoom) return;
+        CloseSheet();
         Room room;
         try { room = hosting ? Room.Create(selectedGame, bootstrap.Text) : Room.ParseInvite(joinInvite.Password, bootstrap.Text); }
         catch (FormatException error) { ReportFailure(hosting ? "创建失败" : "加入失败", error); return; }
@@ -270,8 +233,7 @@ public partial class Lobby : Window
             if (MessageBox.Show(this, $"这是「{room.Game.Name}」的邀请码。切换游戏并加入房间？",
                 "切换游戏模块", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
                 return;
-            selectedGame = room.Game;
-            gameName.Text = selectedGame.Name;
+            SelectGame(room.Game);
         }
         using var cancellation = new CancellationTokenSource();
         startCancellation = cancellation;
@@ -318,9 +280,9 @@ public partial class Lobby : Window
             await EndRoomAsync($"EasyTier 已退出（{code}）。请检查内核文件和虚拟网卡后重试。");
     }
 
-    private async Task TogglePageAsync()
+    private async Task OpenDiagnosticsAsync()
     {
-        SwitchPage(!diagnosticsOpen);
+        ShowPage(diagnosticsPage);
         if (diagnosticsOpen && timer.IsEnabled) await RefreshDiagnostics();
     }
 
@@ -361,7 +323,7 @@ public partial class Lobby : Window
         if (inspecting || !timer.IsEnabled) return;
         int current = generation;
         inspecting = true;
-        inspect.IsEnabled = false;
+        inspect.IsEnabled = refreshNetwork.IsEnabled = false;
         try
         {
             var expected = tunnel.HostAddress;
@@ -386,7 +348,7 @@ public partial class Lobby : Window
             if (current == generation)
             {
                 inspecting = false;
-                inspect.IsEnabled = timer.IsEnabled;
+                inspect.IsEnabled = refreshNetwork.IsEnabled = timer.IsEnabled;
                 if (refreshAfterInspection)
                 {
                     refreshAfterInspection = false;
@@ -458,7 +420,8 @@ public partial class Lobby : Window
         generation++;
         timer.Stop();
         inspecting = refreshAfterInspection = readingDiagnostics = false;
-        inspect.IsEnabled = leave.IsEnabled = false;
+        CloseSheet();
+        inspect.IsEnabled = refreshNetwork.IsEnabled = leave.IsEnabled = gameAction.IsEnabled = inviteFriends.IsEnabled = false;
         verifiedAddress = null;
         UpdateAddressAction();
         CloseChatConnection();
@@ -479,7 +442,7 @@ public partial class Lobby : Window
         finally
         {
             stopping = false;
-            leave.IsEnabled = true;
+            leave.IsEnabled = gameAction.IsEnabled = inviteFriends.IsEnabled = true;
         }
         log.Write(message);
         SetRoom(null);

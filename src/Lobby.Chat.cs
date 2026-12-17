@@ -10,13 +10,13 @@ namespace GameLobby;
 
 public partial class Lobby
 {
-    private const double ChatWideContentWidth = 850;
-    private const double ChatPanelWidth = 320;
-    private const double ChatPanelGap = 12;
+    private const double ChatWideContentWidth = 820;
+    private const double ChatPanelGap = 20;
     private const int ChatHistoryLimit = 120;
 
-    private sealed class ChatLine(string header, string text, bool own, string delivery) : INotifyPropertyChanged
+    private sealed class ChatLine(string name, string header, string text, bool own, string delivery) : INotifyPropertyChanged
     {
+        public string Name { get; } = name;
         public string Header { get; } = header;
         public string Text { get; } = text;
         public bool Own { get; } = own;
@@ -36,28 +36,20 @@ public partial class Lobby
     private bool chatActive, chatExpanded, chatUnread, chatCanSend;
     private int chatUiGeneration;
 
-    private bool ViewingChat => chatPanel.IsVisible && IsActive && WindowState != WindowState.Minimized;
+    private bool ViewingChat => chatPanel.IsVisible && shade.Visibility != Visibility.Visible && IsActive && WindowState != WindowState.Minimized;
     private bool AtLatestChatMessage => chatScroll.ScrollableHeight - chatScroll.VerticalOffset <= 1;
 
     private void InitializeChat()
     {
         chatInput.MaxLength = RoomChat.MaxMessageLength;
-        chatToggle.Click += (_, _) =>
-        {
-            chatExpanded = !chatExpanded;
-            RefreshChatVisibility();
-            if (chatExpanded)
-            {
-                chatScroll.ScrollToBottom();
-                if (chatCanSend) chatInput.Focus();
-            }
-        };
-        chatSend.Click += (_, _) => _ = RunActionAsync(SubmitChatAsync, "发送聊天消息失败");
+        chatToggle.Click += (_, _) => ShowChat(!chatExpanded);
+        chatClose.Click += (_, _) => ShowChat(false);
+        chatSend.Click += (_, _) => _ = RunActionAsync(() => SubmitChatAsync(), "发送聊天消息失败");
         chatInput.KeyDown += (_, e) =>
         {
             if (e.Key != Key.Enter || Keyboard.Modifiers != ModifierKeys.None) return;
             e.Handled = true;
-            if (!e.IsRepeat) _ = RunActionAsync(SubmitChatAsync, "发送聊天消息失败");
+            if (!e.IsRepeat) _ = RunActionAsync(() => SubmitChatAsync(), "发送聊天消息失败");
         };
         chatInput.TextChanged += (_, _) => UpdateChatComposer();
         chatInput.IsKeyboardFocusWithinChanged += (_, _) => UpdateChatComposer();
@@ -67,11 +59,21 @@ public partial class Lobby
         StateChanged += (_, _) => MarkChatReadIfVisible();
     }
 
+    private void ShowChat(bool open)
+    {
+        if (!chatActive) return;
+        chatExpanded = open;
+        RefreshChatVisibility();
+        if (!open) { chatToggle.Focus(); return; }
+        chatScroll.ScrollToBottom();
+        if (chatCanSend) chatInput.Focus();
+    }
+
     private void ResetChatUi(bool active)
     {
         chatUiGeneration++;
         chatActive = active;
-        chatExpanded = false;
+        chatExpanded = active && roomContent.ActualWidth >= ChatWideContentWidth;
         chatMessages.Items.Clear();
         chatScroll.ScrollToTop();
         chatEmpty.Visibility = Visibility.Visible;
@@ -83,11 +85,8 @@ public partial class Lobby
 
     private void RefreshChatVisibility()
     {
-        chatAction.Visibility = Visible(chatActive);
+        chatAction.Visibility = Visible(chatActive && mainPage.Visibility == Visibility.Visible);
         LayoutChatPanel();
-        chatChevron.Angle = chatExpanded ? 180 : 0;
-        chatToggle.SetResourceReference(Control.BackgroundProperty, chatExpanded ? "Tint" : "Surface");
-        chatToggle.SetResourceReference(Control.BorderBrushProperty, chatExpanded ? "Accent" : "Edge");
         chatToggle.SetResourceReference(Control.ForegroundProperty, chatExpanded ? "Accent" : "Ink");
         UpdateChatToggleLabel();
         MarkChatReadIfVisible();
@@ -96,10 +95,12 @@ public partial class Lobby
     private void LayoutChatPanel()
     {
         bool wide = chatExpanded && roomContent.ActualWidth >= ChatWideContentWidth;
-        chatColumn.Width = new GridLength(wide ? ChatPanelWidth + ChatPanelGap : 0);
+        chatColumn.Width = new GridLength(wide ? Math.Clamp(roomContent.ActualWidth * .40, 320, 460) + ChatPanelGap : 0);
         Grid.SetColumn(chatPanel, wide ? 1 : 0);
-        chatPanel.Margin = new Thickness(wide ? ChatPanelGap : 0, 0, 0, 0);
-        membersCard.Visibility = Visible(!chatExpanded || wide);
+        Grid.SetRow(chatPanel, wide ? 0 : 1);
+        Grid.SetRowSpan(chatPanel, wide ? 2 : 1);
+        chatPanel.Margin = new Thickness(wide ? ChatPanelGap : 0, wide ? 0 : 10, 0, 0);
+        membersCard.Visibility = Visible(chatActive && (!chatExpanded || wide));
         chatPanel.Visibility = Visible(chatExpanded);
     }
 
@@ -128,6 +129,7 @@ public partial class Lobby
         chatCanSend = canSend;
         chatStatus.Text = text;
         UpdateChatComposer();
+        UpdateAddressAction();
     }
 
     private void UpdateChatComposer()
@@ -146,7 +148,7 @@ public partial class Lobby
     {
         bool follow = ViewingChat && AtLatestChatMessage && !chatMessages.IsKeyboardFocusWithin;
         string name = own ? $"我（{message.Name}）" : message.Name;
-        var line = new ChatLine($"{name}　{message.SentAt.ToLocalTime():HH:mm}", message.Text, own, delivery);
+        var line = new ChatLine(message.Name, $"{name}　{message.SentAt.ToLocalTime():HH:mm}", message.Text, own, delivery);
         chatMessages.Items.Add(line);
         chatEmpty.Visibility = Visibility.Collapsed;
         if (chatMessages.Items.Count > ChatHistoryLimit)
@@ -160,9 +162,9 @@ public partial class Lobby
         return line;
     }
 
-    private async Task SubmitChatAsync()
+    private async Task SubmitChatAsync(string? quickMessage = null)
     {
-        if (!chatSend.IsEnabled) return;
+        if (!chatCanSend || (quickMessage == null && !chatSend.IsEnabled)) return;
         int current = chatUiGeneration;
         ChatLine? pending = null;
         int confirmed = 0;
@@ -174,9 +176,9 @@ public partial class Lobby
             pending.Delivery = $"已送达 {count}/{total}，发送中…";
         }
 
-        if (SubmitChat(chatInput.Text.Trim(), ShowProgress) is not { } submission) return;
+        if (SubmitChat(quickMessage ?? chatInput.Text.Trim(), ShowProgress) is not { } submission) return;
         var line = AppendChatLine(submission.Message, own: true, submission.Recipients == 0 ? "仅自己可见" : "发送中");
-        chatInput.Clear();
+        if (quickMessage == null) chatInput.Clear();
         chatInput.Focus();
         if (submission.Recipients == 0) return;
 

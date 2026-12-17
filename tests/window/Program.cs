@@ -95,7 +95,9 @@ internal static class WindowChecks
                 window.ShowPeers(snapshot, snapshot.Details);
                 Layout();
                 Check(window.roomState.Text.Contains(count > 1 ? $"已发现 {count-1} 位队友" : "等待好友") &&
-                      window.copyAddress.IsEnabled, "The lobby distinguishes local readiness from teammate discovery");
+                      window.addressText.Text == "10.126.126.1", "The lobby distinguishes local readiness from teammate discovery");
+                window.peerDetails.ShowMember(snapshot.Players[0]);
+                Check(window.peerDetails.copyIp.IsEnabled, "The verified local address can be copied from member details");
                 Check(window.members.table.Items.Count == count && window.countBadge.Text == $"{count} 人", "Roster size");
                 Check(window.diagnosticNodes.table.Items.Count == count + 1, "Diagnostic roster");
             }
@@ -106,9 +108,18 @@ internal static class WindowChecks
             }
 
             Layout();
-            Check(window.systemMode.IsChecked == true && window.emptyState.IsVisible, "Default theme and lobby");
+            var update = window.updatesPage;
+            void Click(Button button)
+            {
+                Check(button.IsVisible && button.IsEnabled, $"Action must be accessible: {button.Name}");
+                button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Layout();
+            }
+            Check(window.systemMode.IsChecked == true && window.home.IsVisible && !window.membersCard.IsVisible &&
+                  window.cover.Background is ImageBrush { ImageSource: BitmapImage { PixelWidth: > 0 } }, "Default theme and lobby");
             Check(!window.chatAction.IsVisible, "Chat entry is hidden outside a room");
-            Check(window.githubButton.IsVisible && window.updateLabel.Text == "安装更新", "GitHub entry and startup update check");
+            Check(window.githubButton.IsVisible && window.updateLabel.Text == "发现更新" && update.actionLabel.Text == "安装更新",
+                "GitHub entry and startup update check");
             var system = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", null);
             Check(((SolidColorBrush)window.Background).Color.R == (system is 0 ? 0x14 : 0xf3), "System theme color");
             window.lightMode.IsChecked = true;
@@ -125,19 +136,30 @@ internal static class WindowChecks
             window.joinInvite.Clear();
             Check(window.inviteHint.IsVisible, "Empty unfocused prompt");
             window.SetRoom(room, true);
-            window.updateButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Click(window.updateButton);
+            Check(update.IsVisible && !window.chatAction.IsVisible && update.updateTitle.Text.Contains("v0.2.0-alpha.9"),
+                "Update page displays the real offer");
+            Click(update.actionButton);
             Check(window.status.Text == "离开房间后可以安装更新。", "An update cannot interrupt a room");
+            Click(window.backButton);
             Roster(1);
+            Click(window.gameAction);
+            Check(window.guideSteps.Items.Count == 3 && !window.portBox.IsVisible, "Civilization uses the LAN guide");
+            Capture("08-civ-guide");
+            Click(window.dismiss);
             var awaiting = NetworkReport.ReadPeers("""[{"hostname":"self","cost":"Local","ipv4":"10.126.126.1"},{"hostname":"friend","cost":"p2p","ipv4":""}]""")
                 .CheckLocalAddress(null, _ => HostNetwork.AddressState.Ready);
             window.ShowPeers(awaiting, awaiting.Details);
             Check(window.roomState.Text.Contains("好友正在加入") && window.countBadge.Text == "2 人" &&
                   window.status.Text == "离开房间后可以安装更新。", "A waiting teammate isn't shown as absent");
+            Click(window.inviteFriends);
             Check(!window.invite.Text.Contains(room.Secret) && !window.host.IsVisible && window.copy.IsVisible, "Private invitation");
+            Click(window.dismiss);
             window.Activate();
             Layout();
-            Check(window.chatAction.IsVisible && !window.chatPanel.IsVisible && window.membersCard.IsVisible &&
-                  !window.chatUnreadDot.IsVisible && !window.chatSend.IsEnabled, "Room chat starts collapsed while the network connects");
+            Check(window.chatAction.IsVisible && window.chatPanel.IsVisible && window.membersCard.IsVisible &&
+                  !window.chatUnreadDot.IsVisible && !window.chatSend.IsEnabled, "Wide rooms open chat beside the roster");
+            Click(window.chatClose);
             window.ShowChatMessage(new ChatMessage("Ming-PC", "可以进游戏了。", DateTimeOffset.Now), own: false);
             Check(window.chatUnreadDot.IsVisible, "A teammate's message marks collapsed chat unread");
             ToggleChat();
@@ -183,7 +205,7 @@ internal static class WindowChecks
             window.ApplyPeerReport(null, "测试成员查询超时");
             Check(window.chatInput.Text == "还没发送的草稿" && window.chatInput.IsReadOnly &&
                   !window.chatSend.IsEnabled && window.chatMessages.Items.Count == chatCount &&
-                  window.countBadge.Text == "待查询" && window.roomState.Text.Contains("重试") && !window.copyAddress.IsEnabled &&
+                  window.countBadge.Text == "待查询" && window.roomState.Text.Contains("重试") && !window.peerDetails.copyIp.IsEnabled &&
                   window.status.Text == "离开房间后可以安装更新。",
                   "An unavailable roster pauses chat and preserves the conversation and draft");
             var configuring = NetworkReport.ReadPeers("""[{"hostname":"self","ipv4":"10.126.126.1","cost":"Local"}]""")
@@ -194,19 +216,29 @@ internal static class WindowChecks
             ToggleChat();
             Check(!window.chatPanel.IsVisible && window.chatColumn.Width.Value == 0 && window.membersCard.IsVisible &&
                   window.chatInput.Text == "还没发送的草稿", "Collapsing chat restores member width and keeps the current draft");
-            window.eye.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Click(window.inviteFriends);
+            Click(window.eye);
             Check(window.invite.Text == room.Invite, "Reveal");
-            window.eye.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Click(window.dismiss);
+            Check(!window.invite.Text.Contains(room.Secret), "Closing a revealed invitation masks its contents again");
             Roster(6);
             Capture("02-six-light");
             window.darkMode.IsChecked = true;
             Roster(2);
             Capture("03-two-dark");
             window.ShowDiagnostics("已连接　PublicServer_DreamLife", "", new("137", "28", "0"));
-            window.togglePage.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Click(window.roomNetwork);
             Check(window.diagnosticsPage.IsVisible && window.broadcastGrid.IsVisible, "Diagnostics navigation");
             Capture("04-diagnostics-dark");
-            window.togglePage.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var conflict = awaiting.CheckLocalAddress(null, _ => HostNetwork.AddressState.Conflict);
+            window.ShowPeers(conflict, conflict.Details);
+            Layout();
+            Check(window.advice.IsVisible && !window.peerDetails.copyIp.IsEnabled, "Address conflicts offer help and block copying");
+            Click(window.advice);
+            Click(window.adviceLog);
+            Check(window.export.IsVisible && !window.logText.Text.Contains(room.Secret), "Conflict guidance links to redacted logs");
+            Click(window.dismiss);
+            Click(window.backButton);
             window.Width = window.MinWidth;
             window.Height = window.MinHeight;
             Layout();
@@ -220,15 +252,42 @@ internal static class WindowChecks
             Check(scroll.ScrollableHeight > 0, "Scrollable roster at minimum size");
             table.ScrollIntoView(table.Items[19]);
             Layout();
-            Check(window.guideBar.IsVisible && window.togglePage.IsVisible && window.githubButton.IsVisible &&
+            Check(window.guideBar.IsVisible && window.roomNetwork.IsVisible && window.githubButton.IsVisible &&
                   window.updateButton.IsVisible && window.status.ActualWidth >= 80 && scroll.VerticalOffset > 0,
                   "Fixed guide and footer at minimum size");
             window.SetRoom(Room.Create(GameProfile.All.Single(p => p.Id == "MCLAN")), true);
             Roster(1);
+            Click(window.gameAction);
+            Check(!window.copyAddress.IsEnabled && !window.sendGame.IsEnabled, "A Java LAN port is required");
             window.gamePort.Text = "25565";
-            Check(window.portBox.IsVisible && Equals(window.copyAddress.ToolTip, "10.126.126.1:25565"),
+            Check(window.portBox.IsVisible && window.copyAddress.IsEnabled && Equals(window.copyAddress.ToolTip, "10.126.126.1:25565"),
                 "Minecraft hosts can share the local address plus a port");
+            Capture("09-minecraft-address");
+            window.gamePort.Text = "65536";
+            Check(!window.copyAddress.IsEnabled, "Out-of-range ports cannot be shared");
+            window.SetRoom(Room.Create(GameProfile.All.Single(p => p.Id == "CUSTOM")), true);
+            Roster(1);
+            window.SetChatStatus("房间里只有你", true);
+            window.chatInput.Text = "未发送的草稿";
+            Click(window.gameAction);
+            Check(window.copyAddress.IsEnabled && Equals(window.copyAddress.ToolTip, "10.126.126.1"),
+                "Custom games allow sharing without a port");
+            window.lanMethod.IsChecked = true;
+            Layout();
+            Check(!window.portBox.IsVisible && window.guideSteps.Items.Count == 3, "Custom LAN steps hide direct connection fields");
+            Capture("10-custom-lan");
+            window.directMethod.IsChecked = true;
+            Layout();
+            Click(window.sendGame);
+            Check(window.chatMessages.Items.Count == 1 && window.chatInput.Text == "未发送的草稿" &&
+                ChatItem<TextBox>(window, 0, "messageBody").Text == "10.126.126.1", "Quick sharing preserves a draft");
+            window.SetRoom(room, hosting: false);
+            Layout();
+            Click(window.gameAction);
+            Check(window.viewChat.IsVisible && !window.sendGame.IsVisible && !window.inviteFriends.IsVisible,
+                "Guests see joining instructions instead of host actions");
             window.SetRoom(null);
+            Layout();
             Check(!window.copyAddress.IsVisible && window.gamePort.Text == "", "Leaving clears the address and port");
             Check(!window.chatAction.IsVisible && window.chatMessages.Items.Count == 0 && window.chatInput.Text.Length == 0,
                 "Leaving a room clears chat history and draft");
@@ -237,19 +296,20 @@ internal static class WindowChecks
             window.ShowUpdateProgress(new(UpdatePhase.Downloading, 67, DownloadBytes: 2233466,
                 ReceivedBytes: 1536000, TotalBytes: 2233466, BytesPerSecond: 523 * 1024, Route: "GitHub"));
             Capture("07-update-minimum-dark");
-            Check(window.updateLabel.Text == "暂停更新" && window.updateButton.IsVisible && !window.footerTools.IsVisible &&
-                  window.updateStage.Text == "增量更新 67%" && window.updateBar.Value == 67 &&
-                  window.updateRoute.ActualWidth >= 50 && window.updateSpeed.Text == "523 KiB/s" &&
-                  window.updateTraffic.Text.Contains("MiB") && window.updateBar.ActualWidth > 400,
+            Check(update.actionLabel.Text == "暂停更新" && update.actionButton.IsVisible && !window.footerTools.IsVisible &&
+                  update.updateStage.Text == "增量更新 67%" && update.updateBar.Value == 67 &&
+                  update.updateRoute.ActualWidth >= 50 && update.updateSpeed.Text == "523 KiB/s" &&
+                  update.updateTraffic.Text.Contains("MiB") && update.updateBar.ActualWidth > 260,
                   "Minimum size shows the transfer and pause button together");
             window.ShowUpdateProgress(new(UpdatePhase.Retrying, 67, Retry: 1, TotalBytes: 2233466));
-            Check(window.updateSpeed.Text == "" && window.updateStage.Text.Contains("重试"), "Retry clears stale speed");
+            Check(update.updateSpeed.Text == "" && update.updateStage.Text.Contains("重试"), "Retry clears stale speed");
             window.ShowUpdateProgress(new(UpdatePhase.Verifying, 100));
-            Check(window.updateTraffic.Text == "" && window.updateRoute.Text == "" && window.updateBar.Value == 100,
+            Check(update.updateTraffic.Text == "" && update.updateRoute.Text == "" && update.updateBar.Value == 100,
                 "Verification clears network details");
             window.SetUpdatePanel(false);
+            Click(window.backButton);
             Layout();
-            Check(window.footerStatus.IsVisible && window.footerTools.IsVisible && !window.transferPanel.IsVisible,
+            Check(window.footerStatus.IsVisible && window.footerTools.IsVisible && !update.transferPanel.IsVisible,
                 "Restoring the normal footer after an update");
             window.Close();
             var reopened = new Lobby();

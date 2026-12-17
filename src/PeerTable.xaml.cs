@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 
@@ -6,21 +5,23 @@ namespace GameLobby;
 
 public partial class PeerTable : UserControl
 {
-    private sealed record Row(string Name, string Address, string Route, string Initial, Visibility Badge);
-    private NetworkReport.Member[] previous = [];
+    private PeerRow[] previous = [];
 
     public PeerTable() => InitializeComponent();
     public bool Diagnostic { get; set; }
+    internal event Action<NetworkReport.Member>? MemberRequested;
 
-    internal void ShowNodes(NetworkReport.Member[] nodes)
+    internal void ShowPeers(NetworkReport.PeerState? snapshot)
     {
-        routeColumn.Header = Diagnostic ? "类型" : "连接";
-        if (previous.SequenceEqual(nodes)) return;
-        previous = nodes;
-        table.ItemsSource = nodes.Select(n => new Row(n.Name, n.Address, Diagnostic
-                ? n.Local ? "本机" : n.Shared ? "共享引导节点" : "远端节点"
-                : n.Route == "中转" ? "中继" : n.Route,
-            n.Name.Length == 0 ? "?" : StringInfo.GetNextTextElement(n.Name),
-            Diagnostic ? Visibility.Collapsed : Visibility.Visible)).ToArray();
+        PeerRow[] rows = snapshot == null ? [] : (Diagnostic ? snapshot.Nodes : snapshot.Players)
+            .Select(member => PeerRow.From(snapshot, member)).ToArray();
+        if (previous.SequenceEqual(rows)) return;
+        previous = rows;
+        table.ItemsSource = rows;
+    }
+
+    private void OpenDetails(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: PeerRow row }) MemberRequested?.Invoke(row.Member);
     }
 }
