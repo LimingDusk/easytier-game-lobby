@@ -1,0 +1,83 @@
+name: Mirror release to JihuLab
+run-name: Mirror ${{ inputs.tag }} to JihuLab
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub release tag (e.g. v0.4.5)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jihulab-mirror-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'LimingDusk/easytier-game-lobby' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ inputs.tag }}
+      EXE: GameLobby-win-x64.exe
+      MANIFEST: GameLobby-win-x64.blocks.json
+      PROJECT: https://jihulab.com/api/v4/projects/396761
+    steps:
+      - name: Verify published GitHub assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || { echo "Invalid version tag"; exit 1; }
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json tagName,isDraft,assets > release.json
+          jq -e --arg tag "$TAG" '.tagName == $tag and .isDraft == false' release.json >/dev/null
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$EXE" -p "$MANIFEST"
+          for file in "$EXE" "$MANIFEST"; do
+            digest=$(jq -er --arg file "$file" '.assets[] | select(.name == $file) | .digest' release.json)
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s  %s\n' "${digest#sha256:}" "$file" | sha256sum -c -
+          done
+          jq -e --arg tag "$TAG" --arg hash "$(sha256sum "$EXE" | cut -d' ' -f1)" \
+            --argjson size "$(wc -c < "$EXE")" \
+            '.Tag == $tag and .Size == $size and (.Sha256 | ascii_downcase) == $hash' "$MANIFEST" >/dev/null
+
+      - name: Mirror missing files and verify anonymous downloads
+        env:
+          DEPLOY_TOKEN: ${{ secrets.LIMING }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${DEPLOY_TOKEN:?Missing JihuLab project deploy token}"
+          [[ "$DEPLOY_TOKEN" != *[[:space:]]* ]] || { echo "Unexpected whitespace in token"; exit 1; }
+          # Never send the deploy token to a redirect target or a different project.
+          http=(curl -q -sS --proto '=https' --connect-timeout 15 --max-time 240)
+          "${http[@]}" -f "$PROJECT" | jq -e --arg repo "$GITHUB_REPOSITORY" \
+            '.path_with_namespace == $repo and .visibility == "public"' >/dev/null
+          base="$PROJECT/packages/generic/GameLobby/$TAG"
+          missing=()
+          for file in "$EXE" "$MANIFEST"; do
+            status=$("${http[@]}" -o check -w '%{http_code}' "$base/$file")
+            case "$status" in
+              200) cmp -s "$file" check || { echo "Refusing to overwrite $file"; exit 1; } ;;
+              404) missing+=("$file") ;;
+              *) echo "Preflight failed for $file (HTTP $status)"; exit 1 ;;
+            esac
+          done
+          if (( ${#missing[@]} == 0 )); then
+            echo "Both files already match at $base"
+            exit 0
+          fi
+          for file in "${missing[@]}"; do
+            status=$(printf 'DEPLOY-TOKEN: %s\n' "$DEPLOY_TOKEN" | \
+              "${http[@]}" -H @- -T "$file" -o /dev/null -w '%{http_code}' "$base/$file")
+            [[ "$status" == 201 ]] || { echo "Upload failed for $file (HTTP $status)"; exit 1; }
+            echo "Uploaded $file"
+            status=$("${http[@]}" -o check -w '%{http_code}' "$base/$file")
+            [[ "$status" == 200 ]] && cmp -s "$file" check || { echo "Readback failed for $file (HTTP $status)"; exit 1; }
+          done
+          echo "Verified both public files at $base"
